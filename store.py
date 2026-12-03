@@ -88,6 +88,8 @@ def _apply_filters(query, filters: dict):
             query = query.filter(Hit.link_id == int(link_id))
         except (TypeError, ValueError):
             pass
+    if filters.get("has_link"):
+        query = query.filter(Hit.link_id.isnot(None))
     link_ids = filters.get("link_id_in")
     if link_ids and len(link_ids) <= FILTER_LINK_MAX_ITEMS:
         normalized_ids = []

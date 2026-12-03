@@ -645,6 +645,7 @@ DASHBOARD_HTML = """
             <label for="filter-link">Generated link</label>
             <select id="filter-link" name="link">
               <option value="">Any</option>
+              <option value="_any" {{ 'selected' if filter_link == '_any' else '' }} title="Only hits on self-generated tracked links, hiding untargeted scanner noise">Any generated link</option>
               {% for link in tracked_links %}
               <option value="{{ link.get('_id') }}" {{ 'selected' if filter_link == (link.get('_id')|string) else '' }}>{{ link.get('label') or link.get('token') }}</option>
               {% endfor %}
@@ -3023,9 +3024,16 @@ def _parse_filters():
         hosts.append(url_host[:FILTER_HOST_MAX_LEN])
     if hosts:
         filters["host_in"] = hosts[:FILTER_HOST_MAX_ITEMS]
-    link_id = request.args.get("link", type=int)
-    if link_id is not None and link_id >= 1:
-        filters["link_id"] = link_id
+    link_raw = (request.args.get("link") or "").strip()
+    if link_raw == "_any":
+        filters["has_link"] = True
+    else:
+        try:
+            link_id = int(link_raw)
+        except (TypeError, ValueError):
+            link_id = 0
+        if link_id >= 1:
+            filters["link_id"] = link_id
     ip = (request.args.get("ip") or "").strip()
     if ip and len(ip) <= 45:
         filters["ip_exact"] = ip
@@ -3083,9 +3091,16 @@ def _parse_filters_from_form(form):
         hosts.append(url_host[:FILTER_HOST_MAX_LEN])
     if hosts:
         filters["host_in"] = hosts[:FILTER_HOST_MAX_ITEMS]
-    link_id = form.get("return_link", type=int)
-    if link_id is not None and link_id >= 1:
-        filters["link_id"] = link_id
+    link_raw = (form.get("return_link") or "").strip()
+    if link_raw == "_any":
+        filters["has_link"] = True
+    else:
+        try:
+            link_id = int(link_raw)
+        except (TypeError, ValueError):
+            link_id = 0
+        if link_id >= 1:
+            filters["link_id"] = link_id
     return filters
 
 
@@ -3305,7 +3320,7 @@ def _redirect_after_hit_delete(form, deleted: int | None = None):
         location=filters.get("location_substring") or None,
         path=filters.get("path_substring") or None,
         hosts=filters.get("host_in") or None,
-        link=filters.get("link_id") or None,
+        link="_any" if filters.get("has_link") else (filters.get("link_id") or None),
         visitor_fp=visitor_q,
         repeat=repeat_q,
         sort_visitor=bool(filters.get("sort_by_visitor_fp")),

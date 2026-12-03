@@ -234,3 +234,30 @@ def test_split_url_input():
     # hidden-file scanner paths must stay path substrings, not hostnames
     assert admin_app._split_url_input(".svn/wc.db") == (None, None)
     assert admin_app._split_url_input(".env.local") == (None, None)
+
+
+
+def test_has_link_filter_hides_scanner_noise():
+    store.delete_all()
+    link = store.create_tracked_link(host="example.com", settings={"mode": "error", "status_code": 404})
+    # hit ueber den koeder-link
+    store.add_hit({"ip": "203.0.113.8", "host": "example.com", "path": "/l/" + link["token"], "method": "GET", "link_id": link["_id"]})
+    # globaler scanner-hit ohne link
+    store.add_hit({"ip": "198.51.100.7", "host": "example.com", "path": "/.env", "method": "GET"})
+    with admin_app.app.test_client() as client:
+        resp = client.get("/?link=_any", headers=_basic_auth())
+        assert resp.status_code == 200
+        assert b"203.0.113.8" in resp.data
+        assert b"198.51.100.7" not in resp.data
+        # store-ebene
+        hits = store.get_hits(filters={"has_link": True})
+        assert len(hits) == 1
+        assert hits[0]["link_id"] == link["_id"]
+        # gruppierung respektiert den filter ebenfalls (filter wirken vor aggregation)
+        groups = store.get_visitor_groups(filters={"has_link": True})
+        assert len(groups) == 1
+        # dropdown-option existiert im template
+        assert b'value="_any"' in resp.data
+        # ohne filter weiterhin beide sichtbar
+        resp_all = client.get("/", headers=_basic_auth())
+        assert b"198.51.100.7" in resp_all.data
