@@ -158,6 +158,7 @@ def add_hit(record: dict) -> int:
                 latitude=record.get("latitude"),
                 longitude=record.get("longitude"),
                 city=record.get("city"),
+                country_iso=record.get("country_iso"),
                 client_fingerprint=json.dumps(record.get("client_fingerprint") or {})
                 if record.get("client_fingerprint")
                 else None,
@@ -233,6 +234,7 @@ def get_visitor_groups(limit: int = 500, offset: int = 0, filters: dict | None =
             func.count(func.distinct(Hit.ip)).label("ip_count"),
             func.count(func.distinct(Hit.path)).label("path_count"),
             func.max(Hit.id).label("latest_hit_id"),
+            func.group_concat(Hit.country_iso.distinct()).label("country_isos"),
         )
         q = _apply_filters(q, filters or {})
         q = q.group_by(key).order_by(func.max(Hit.created_at).desc())
@@ -249,6 +251,7 @@ def get_visitor_groups(limit: int = 500, offset: int = 0, filters: dict | None =
                     "ip_count": r.ip_count,
                     "path_count": r.path_count,
                     "latest_hit_id": r.latest_hit_id,
+                    "country_isos": r.country_isos or "",
                 }
             )
         return out
@@ -469,8 +472,9 @@ def list_tracked_links(sort: str = "newest", limit: int = 500, offset: int = 0) 
         unique_ips = func.count(func.distinct(Hit.ip)).label("unique_ips")
         first_hit = func.min(Hit.created_at).label("first_hit")
         last_hit = func.max(Hit.created_at).label("last_hit")
+        link_isos = func.group_concat(Hit.country_iso.distinct()).label("link_isos")
         q = (
-            s.query(TrackedLink, total_hits, unique_ips, first_hit, last_hit)
+            s.query(TrackedLink, total_hits, unique_ips, first_hit, last_hit, link_isos)
             .outerjoin(Hit, Hit.link_id == TrackedLink.id)
             .group_by(TrackedLink.id)
         )
@@ -485,7 +489,7 @@ def list_tracked_links(sort: str = "newest", limit: int = 500, offset: int = 0) 
         q = q.order_by(sort_map.get(sort, TrackedLink.created_at.desc()))
         rows = q.offset(offset).limit(limit).all()
         out = []
-        for link, hits, ips, first, last in rows:
+        for link, hits, ips, first, last, isos in rows:
             out.append(
                 _link_to_dict(
                     link,
@@ -494,6 +498,7 @@ def list_tracked_links(sort: str = "newest", limit: int = 500, offset: int = 0) 
                         "unique_ips": int(ips or 0),
                         "first_hit": first.isoformat() + "Z" if first else None,
                         "last_hit": last.isoformat() + "Z" if last else None,
+                        "country_isos": isos or "",
                     },
                 )
             )

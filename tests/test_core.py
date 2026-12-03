@@ -110,7 +110,7 @@ def test_visitor_groups_aggregate_per_fingerprint():
 
 def test_admin_dashboard_visitor_grouping_view():
     store.delete_all()
-    store.add_hit({"ip": "203.0.113.8", "host": "example.com", "path": "/x", "method": "GET"})
+    store.add_hit({"ip": "203.0.113.8", "host": "example.com", "path": "/x", "method": "GET", "country_iso": "NL"})
     with admin_app.app.test_client() as client:
         resp = client.get("/?group=visitor", headers=_basic_auth())
         assert resp.status_code == 200
@@ -128,3 +128,35 @@ def test_admin_dashboard_visitor_grouping_view():
         assert body.count('class="pagination"') == 2
         # visitor-modus hat ebenfalls pagination oben und unten
         assert resp.data.decode().count('class="pagination"') == 2
+
+
+def test_country_flags_in_grouping_hits_and_links():
+    store.delete_all()
+    store.add_hit({"ip": "203.0.113.8", "host": "example.com", "path": "/x", "method": "GET", "country_iso": "NL"})
+    store.add_hit({"ip": "198.51.100.7", "host": "example.com", "path": "/y", "method": "GET", "country_iso": "DE"})
+    nl_flag = "\U0001f1f3\U0001f1f1"  # regional indicators N+L
+    de_flag = "\U0001f1e9\U0001f1ea"  # regional indicators D+E
+
+    groups = store.get_visitor_groups()
+    by_ip = {g["ip"]: g for g in groups}
+    assert "NL" in by_ip["203.0.113.8"]["country_isos"]
+    assert "DE" in by_ip["198.51.100.7"]["country_isos"]
+
+    with admin_app.app.test_client() as client:
+        # grouping view: flag per row, whole row carries the drilldown href
+        body = client.get("/?group=visitor", headers=_basic_auth()).data.decode()
+        assert nl_flag in body
+        assert de_flag in body
+        assert 'data-href="/?ip=203.0.113.8"' in body
+        # hits list: flag in the location cell
+        body_hits = client.get("/", headers=_basic_auth()).data.decode()
+        assert nl_flag in body_hits
+        # links overview: hit countries per generated link
+        link = store.create_tracked_link(
+            host="example.com",
+            settings={"mode": "error", "status_code": 404},
+            label="flagtest",
+        )
+        store.add_hit({"ip": "203.0.113.8", "host": "example.com", "path": link["path"], "method": "GET", "country_iso": "NL", "link_id": link["_id"]})
+        body_links = client.get("/links", headers=_basic_auth()).data.decode()
+        assert nl_flag in body_links

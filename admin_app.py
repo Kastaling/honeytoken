@@ -207,6 +207,26 @@ def _location_str(h):
     return ", ".join(parts) if parts else (loc.get("country") or "—")
 
 
+def _flag_emoji(iso):
+    """Render an ISO 3166-1 alpha-2 code as a flag emoji (regional indicators)."""
+    if not iso or len(iso) != 2 or not iso.isalpha():
+        return ""
+    return "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in iso.upper())
+
+
+def _flags_cell(iso_csv, max_flags=3):
+    """Render a comma-separated list of ISO codes as flag emojis, capped with +N."""
+    isos = []
+    for iso in (iso_csv or "").split(","):
+        iso = iso.strip()
+        if iso and iso not in isos:
+            isos.append(iso)
+    flags = "".join(_flag_emoji(i) for i in isos[:max_flags])
+    if len(isos) > max_flags:
+        flags += "+" + str(len(isos) - max_flags)
+    return flags
+
+
 def _gpu_str(h):
     cf = h.get("client_fingerprint") or {}
     return (cf.get("webgl_renderer") or "—")[:48]
@@ -387,6 +407,7 @@ DASHBOARD_HTML = """
     .visitor a { color: var(--green); text-decoration: none; }
     .visitor a:hover { text-decoration: underline; }
     .drill { color: var(--text); text-decoration: none; white-space: nowrap; }
+    .flags { font-size: 1rem; white-space: nowrap; }
     .drill:hover { text-decoration: underline; }
     .ts { color: var(--muted); white-space: nowrap; font-size: 0.8rem; }
     .empty { color: var(--muted); padding: 3rem; text-align: center; }
@@ -649,6 +670,7 @@ DASHBOARD_HTML = """
         <tr>
           <th>Visitor</th>
           <th>IP</th>
+          <th title="Countries of the hits of this visitor">Flags</th>
           <th title="Number of hits from this visitor">Visits</th>
           <th title="Distinct paths requested">Paths</th>
           <th title="{{ timezone }}">First seen</th>
@@ -658,14 +680,16 @@ DASHBOARD_HTML = """
       </thead>
       <tbody>
         {% for g in visitor_groups %}
-        <tr class="data-row">
+        {% if g.get('visitor_fp_id') %}{% set drill_href = '/?visitor_fp=' + g.get('visitor_fp_id') + '&sort_visitor=1' %}{% else %}{% set drill_href = '/?ip=' + g.get('ip', '') %}{% endif %}
+        <tr class="data-row" data-href="{{ drill_href }}">
           <td class="visitor" title="{{ g.get('visitor_fp_id') or 'no fingerprint' }}">{% if g.get('visitor_fp_id') %}{{ g.get('visitor_fp_id')[:12] }}{% else %}no fingerprint{% endif %}</td>
           <td class="ip">{{ g.get('ip', '') }}{% if g.get('ip_count', 0) > 1 %} (+{{ g.get('ip_count') - 1 }}){% endif %}</td>
+          <td class="flags" title="{{ g.get('country_isos') }}">{{ flags_cell(g.get('country_isos')) }}</td>
           <td>{{ g.get('visits') }}</td>
           <td>{{ g.get('path_count') }}</td>
           <td class="ts" title="{{ timezone }}">{{ format_ts_readable(g.get('first_seen'), timezone) }}</td>
           <td class="ts" title="{{ timezone }}">{{ format_ts_readable(g.get('last_seen'), timezone) }}</td>
-          <td>{% if g.get('visitor_fp_id') %}<a class="drill" href="/?visitor_fp={{ g.get('visitor_fp_id') }}&sort_visitor=1">hits ({{ g.get('visits') }})</a>{% else %}<a class="drill" href="/?ip={{ g.get('ip') }}">hits ({{ g.get('visits') }})</a>{% endif %}</td>
+          <td><a class="drill" href="{{ drill_href }}">hits ({{ g.get('visits') }})</a></td>
         </tr>
         {% endfor %}
       </tbody>
@@ -713,7 +737,7 @@ DASHBOARD_HTML = """
           <td class="ts" title="{{ timezone }}">{{ format_ts_readable(h.get('_ts'), timezone) }}</td>
           <td>{% set hd = host_display(h) %}<span class="{{ hd[1] }}" title="{{ hd[0] }}">{{ hd[0] }}</span></td>
           <td class="ip">{{ h.get('ip', '') }}</td>
-          <td class="location">{{ location_str(h) }}</td>
+          <td class="location">{% set fl = flag_emoji(h.get('country_iso')) %}{% if fl %}{{ fl}} {% endif %}{{ location_str(h) }}</td>
           <td class="path" title="{{ h.get('path', '') }}">{{ h.get('path', '') }}</td>
           <td>{% set link = tracked_links_by_id.get(h.get('link_id')) %}{% if link %}<a href="/links/{{ link.get('_id') }}">{{ link.get('label') or link.get('token') }}</a>{% else %}—{% endif %}</td>
           <td class="gpu" title="{{ gpu_str(h) }}">{{ gpu_str(h) }}</td>
@@ -1030,6 +1054,16 @@ DASHBOARD_HTML = """
       document.querySelectorAll('.data-row').forEach(function(row) {
         row.addEventListener('click', function(e) {
           if (e.target.closest('a, button, input, select, textarea, label, form, .hit-map, .select-col')) return;
+          var href = row.getAttribute('data-href');
+          if (href) {
+            if (window.getSelection && window.getSelection().toString()) return;
+            if (e.ctrlKey || e.metaKey) {
+              window.open(href, '_blank');
+            } else {
+              window.location.href = href;
+            }
+            return;
+          }
           toggleDetail(row.getAttribute('data-id'));
         });
       });
@@ -1425,7 +1459,7 @@ LINKS_HTML = """
       </div>
       {% if links %}
       <table class="links-stats-table">
-        <thead><tr><th>Link</th><th>Host</th><th>Mode</th><th>Total</th><th>Unique IPs</th><th>Last hit</th><th class="links-stats-actions-header" aria-label="Actions"></th></tr></thead>
+        <thead><tr><th>Link</th><th>Host</th><th>Mode</th><th>Total</th><th>Unique IPs</th><th title="Countries of the hits on this link">Flags</th><th>Last hit</th><th class="links-stats-actions-header" aria-label="Actions"></th></tr></thead>
         <tbody>
           {% for link in links %}
           {% set lp = link.get('path') or '' %}
@@ -1449,6 +1483,7 @@ LINKS_HTML = """
             <td>{% set ls = link.get('settings') or {} %}{% if ls.get('random_actions_enabled') and ls.get('actions') %}random ({{ ls.get('actions')|length }}){% else %}{{ ls.get('mode', 'error') }}{% endif %}</td>
             <td>{{ link.get('total_hits', 0) }}</td>
             <td>{{ link.get('unique_ips', 0) }}</td>
+            <td class="flags" title="{{ link.get('country_isos') }}">{{ flags_cell(link.get('country_isos')) }}</td>
             <td>{{ format_ts_readable(link.get('last_hit'), timezone) }}</td>
             <td class="cell-actions"><a class="action-link" href="/links/{{ link.get('_id') }}">Details</a><a class="action-link" href="/?link={{ link.get('_id') }}">Hits</a></td>
           </tr>
@@ -3137,6 +3172,8 @@ def dashboard():
         domain=ROOT_DOMAIN,
         timezone=display_tz,
         location_str=_location_str,
+        flag_emoji=_flag_emoji,
+        flags_cell=_flags_cell,
         gpu_str=_gpu_str,
         fingerprint_str=_fingerprint_str,
         visitor_display=_visitor_display,
@@ -3273,6 +3310,7 @@ def _render_links_page(created_url: str = "", error: str = ""):
         status_options=STATUS_OPTIONS,
         timezone=timezone_name,
         format_ts_readable=_format_ts_readable,
+        flags_cell=_flags_cell,
         tracked_link_scheme=_tracked_link_public_scheme(),
         custom_token_max_len=LINK_TOKEN_MAX_LEN,
         max_generated_url_len=ACTION_URL_MAX_LEN,
