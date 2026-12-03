@@ -37,6 +37,8 @@ from store import (
     get_hits,
     get_hits_count,
     get_tracked_link_stats,
+    get_visitor_groups,
+    get_visitor_groups_count,
     list_tracked_links,
     update_tracked_link,
 )
@@ -205,6 +207,26 @@ def _location_str(h):
     return ", ".join(parts) if parts else (loc.get("country") or "—")
 
 
+def _flag_emoji(iso):
+    """Render an ISO 3166-1 alpha-2 code as a flag emoji (regional indicators)."""
+    if not iso or len(iso) != 2 or not iso.isalpha():
+        return ""
+    return "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in iso.upper())
+
+
+def _flags_cell(iso_csv, max_flags=3):
+    """Render a comma-separated list of ISO codes as flag emojis, capped with +N."""
+    isos = []
+    for iso in (iso_csv or "").split(","):
+        iso = iso.strip()
+        if iso and iso not in isos:
+            isos.append(iso)
+    flags = "".join(_flag_emoji(i) for i in isos[:max_flags])
+    if len(isos) > max_flags:
+        flags += "+" + str(len(isos) - max_flags)
+    return flags
+
+
 def _gpu_str(h):
     cf = h.get("client_fingerprint") or {}
     return (cf.get("webgl_renderer") or "—")[:48]
@@ -350,6 +372,12 @@ def _format_ts_readable(ts, tz_name=DEFAULT_TIMEZONE):
     return local.strftime("%b %d, %Y, %I:%M:%S %p")
 
 
+SORT_TH_MACRO = """
+{% macro th_sort(key, label, title='') -%}
+<th{% if title %} title="{{ title }}"{% endif %}><a class="sort-link" href="{{ sort_href(key) }}">{{ label }}{% if sort_key == key %}<span class="sort-arrow">{% if sort_dir == 'asc' %}&#9650;{% else %}&#9660;{% endif %}</span>{% endif %}</a></th>
+{%- endmacro %}
+"""
+
 DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html lang="en">
@@ -384,6 +412,13 @@ DASHBOARD_HTML = """
     .visitor { font-family: ui-monospace, monospace; font-size: 0.75rem; }
     .visitor a { color: var(--green); text-decoration: none; }
     .visitor a:hover { text-decoration: underline; }
+    .sort-link { color: inherit; text-decoration: none; display: inline-block; }
+    .sort-link:hover { color: var(--text); }
+    .sort-arrow { font-size: 0.65rem; }
+    .drill { color: var(--text); text-decoration: none; white-space: nowrap; }
+    .flags { font-size: 1rem; white-space: nowrap; }
+    .provider { display: block; font-size: 0.68rem; color: var(--muted); font-family: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 150px; }
+    .drill:hover { text-decoration: underline; }
     .ts { color: var(--muted); white-space: nowrap; font-size: 0.8rem; }
     .empty { color: var(--muted); padding: 3rem; text-align: center; }
     .expand { cursor: pointer; color: var(--accent); font-size: 0.8rem; user-select: none; }
@@ -538,6 +573,9 @@ DASHBOARD_HTML = """
         {% if filter_path %}<input type="hidden" name="path" value="{{ filter_path }}">{% endif %}
         {% for h in filter_hosts %}<input type="hidden" name="host" value="{{ h }}">{% endfor %}
         {% if filter_link %}<input type="hidden" name="link" value="{{ filter_link }}">{% endif %}
+        {% if filter_ip %}<input type="hidden" name="ip" value="{{ filter_ip }}">{% endif %}
+        {% if group_by_visitor %}<input type="hidden" name="group" value="visitor">{% endif %}
+        {% if sort_key %}<input type="hidden" name="sort" value="{{ sort_key }}"><input type="hidden" name="dir" value="{{ sort_dir }}">{% endif %}
         <label for="page-num-top">Jump to page</label>
         <input type="number" id="page-num-top" name="page" min="1" max="{{ total_pages }}" value="{{ page }}" aria-label="Page number" style="width:3.5rem;padding:0.35rem 0.5rem;font-size:0.875rem;background:var(--surface);border:1px solid var(--border);color:var(--text);border-radius:4px;text-align:center;">
         <button type="submit">Go</button>
@@ -552,6 +590,9 @@ DASHBOARD_HTML = """
         {% if filter_path %}<input type="hidden" name="path" value="{{ filter_path }}">{% endif %}
         {% for h in filter_hosts %}<input type="hidden" name="host" value="{{ h }}">{% endfor %}
         {% if filter_link %}<input type="hidden" name="link" value="{{ filter_link }}">{% endif %}
+        {% if filter_ip %}<input type="hidden" name="ip" value="{{ filter_ip }}">{% endif %}
+        {% if group_by_visitor %}<input type="hidden" name="group" value="visitor">{% endif %}
+        {% if sort_key %}<input type="hidden" name="sort" value="{{ sort_key }}"><input type="hidden" name="dir" value="{{ sort_dir }}">{% endif %}
         <label for="per-page-top">Per page</label>
         <select name="per_page" id="per-page-top" onchange="this.form.submit()" aria-label="Results per page">
           {% for n in per_page_options %}
@@ -566,6 +607,9 @@ DASHBOARD_HTML = """
       <form method="get" action="" id="filters-form">
         <input type="hidden" name="page" value="1">
         <input type="hidden" name="per_page" value="{{ per_page }}">
+        {% if filter_ip %}<input type="hidden" name="ip" value="{{ filter_ip }}">{% endif %}
+        {% if filter_no_fp %}<input type="hidden" name="no_fp" value="1">{% endif %}
+        {% if sort_key %}<input type="hidden" name="sort" value="{{ sort_key }}"><input type="hidden" name="dir" value="{{ sort_dir }}">{% endif %}
         <div class="filters-row">
           <div class="filter-group">
             <label for="filter-gpu">GPU detected</label>
@@ -595,6 +639,13 @@ DASHBOARD_HTML = """
             </select>
           </div>
           <div class="filter-group">
+            <label for="filter-group">Group by</label>
+            <select id="filter-group" name="group">
+              <option value="">Hits</option>
+              <option value="visitor" {{ 'selected' if group_by_visitor else '' }}>Visitor (one row per visitor)</option>
+            </select>
+          </div>
+          <div class="filter-group">
             <label for="filter-location">Location contains</label>
             <input type="text" id="filter-location" name="location" value="{{ filter_location }}" placeholder="e.g. United States" maxlength="200">
           </div>
@@ -606,6 +657,7 @@ DASHBOARD_HTML = """
             <label for="filter-link">Generated link</label>
             <select id="filter-link" name="link">
               <option value="">Any</option>
+              <option value="_any" {{ 'selected' if filter_link == '_any' else '' }} title="Only hits on self-generated tracked links, hiding untargeted scanner noise">Any generated link</option>
               {% for link in tracked_links %}
               <option value="{{ link.get('_id') }}" {{ 'selected' if filter_link == (link.get('_id')|string) else '' }}>{{ link.get('label') or link.get('token') }}</option>
               {% endfor %}
@@ -627,7 +679,41 @@ DASHBOARD_HTML = """
         </div>
       </form>
     </section>
-    {% if hits %}
+{% if group_by_visitor %}
+    {% if visitor_groups %}
+    <table id="hits-table">
+      <thead>
+        <tr>
+          {{ th_sort('visitor', 'Visitor') }}
+          {{ th_sort('ip', 'IP') }}
+          {{ th_sort('location', 'Location', 'Countries of the hits of this visitor') }}
+          {{ th_sort('visits', 'Visits', 'Number of hits from this visitor') }}
+          {{ th_sort('paths', 'Paths', 'Distinct paths requested') }}
+          {{ th_sort('first_seen', 'First seen', timezone) }}
+          {{ th_sort('last_seen', 'Last seen', timezone) }}
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for g in visitor_groups %}
+        {% if g.get('visitor_fp_id') %}{% set drill_href = drill_prefix + 'visitor_fp=' + g.get('visitor_fp_id') + '&sort_visitor=1' %}{% else %}{% set drill_href = drill_prefix + 'ip=' + g.get('ip', '') + '&no_fp=1' %}{% endif %}
+        <tr class="data-row" data-href="{{ drill_href }}">
+          <td class="visitor" title="{{ g.get('visitor_fp_id') or 'no fingerprint' }}">{% if g.get('visitor_fp_id') %}{{ g.get('visitor_fp_id')[:12] }}{% else %}no fingerprint{% endif %}</td>
+          <td class="ip">{{ g.get('ip', '') }}{% if g.get('ip_count', 0) > 1 %} (+{{ g.get('ip_count') - 1 }}){% endif %}{% if g.get('provider') %}<span class="provider" title="{{ g.get('provider') }}">{{ g.get('provider')[:32] }}</span>{% endif %}</td>
+          <td class="flags" title="{{ g.get('country_isos') }}">{{ flags_cell(g.get('country_isos')) }}</td>
+          <td>{{ g.get('visits') }}</td>
+          <td>{{ g.get('path_count') }}</td>
+          <td class="ts" title="{{ timezone }}">{{ format_ts_readable(g.get('first_seen'), timezone) }}</td>
+          <td class="ts" title="{{ timezone }}">{{ format_ts_readable(g.get('last_seen'), timezone) }}</td>
+          <td><a class="drill" href="{{ drill_href }}">hits ({{ g.get('visits') }})</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="empty">No hits yet.</p>
+    {% endif %}
+{% elif hits %}
     <form method="post" action="/hits/delete" id="bulk-delete-form">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <input type="hidden" name="return_page" value="{{ page }}">
@@ -650,14 +736,14 @@ DASHBOARD_HTML = """
       <thead>
         <tr>
           <th class="select-col"></th>
-          <th title="{{ timezone }}">Time</th>
-          <th>Host</th>
-          <th>IP</th>
-          <th>Location</th>
-          <th>Path</th>
-          <th>Link</th>
-          <th>GPU</th>
-          <th>Visitor</th>
+          {{ th_sort('time', 'Time', timezone) }}
+          {{ th_sort('host', 'Host') }}
+          {{ th_sort('ip', 'IP') }}
+          {{ th_sort('location', 'Location') }}
+          {{ th_sort('path', 'Path') }}
+          {{ th_sort('link', 'Link') }}
+          {{ th_sort('gpu', 'GPU') }}
+          {{ th_sort('visitor', 'Visitor') }}
         </tr>
       </thead>
       <tbody>
@@ -666,8 +752,8 @@ DASHBOARD_HTML = """
           <td class="select-col"><input type="checkbox" class="row-select" name="hit_id" value="{{ h.get('_id') }}" form="bulk-delete-form" aria-label="Select hit {{ h.get('_id') }}"></td>
           <td class="ts" title="{{ timezone }}">{{ format_ts_readable(h.get('_ts'), timezone) }}</td>
           <td>{% set hd = host_display(h) %}<span class="{{ hd[1] }}" title="{{ hd[0] }}">{{ hd[0] }}</span></td>
-          <td class="ip">{{ h.get('ip', '') }}</td>
-          <td class="location">{{ location_str(h) }}</td>
+          <td class="ip">{{ h.get('ip', '') }}{% if h.get('provider') %}<span class="provider" title="{{ h.get('provider') }}">{{ h.get('provider')[:32] }}</span>{% endif %}</td>
+          <td class="location">{% set fl = flag_emoji(h.get('country_iso')) %}{% if fl %}{{ fl}} {% endif %}{{ location_str(h) }}</td>
           <td class="path" title="{{ h.get('path', '') }}">{{ h.get('path', '') }}</td>
           <td>{% set link = tracked_links_by_id.get(h.get('link_id')) %}{% if link %}<a href="/links/{{ link.get('_id') }}">{{ link.get('label') or link.get('token') }}</a>{% else %}—{% endif %}</td>
           <td class="gpu" title="{{ gpu_str(h) }}">{{ gpu_str(h) }}</td>
@@ -729,7 +815,10 @@ DASHBOARD_HTML = """
       <span><span class="selected-count">0</span> selected</span>
       <button type="submit" form="bulk-delete-form" class="btn-bulk-del" disabled>Delete selected</button>
     </div>
-    {% if total_pages >= 1 %}
+        {% else %}
+    <p class="empty">No hits yet.</p>
+    {% endif %}
+{% if total_pages >= 1 %}
     <nav class="pagination" aria-label="Hits pagination">
       <span class="page-info">Page {{ page }} of {{ total_pages }}</span>
       <a href="?page={{ page - 1 }}&per_page={{ per_page }}{{ filter_query_string }}" class="{{ 'disabled' if page <= 1 else '' }}" aria-label="Previous page">Prev</a>
@@ -744,6 +833,9 @@ DASHBOARD_HTML = """
         {% if filter_path %}<input type="hidden" name="path" value="{{ filter_path }}">{% endif %}
         {% for h in filter_hosts %}<input type="hidden" name="host" value="{{ h }}">{% endfor %}
         {% if filter_link %}<input type="hidden" name="link" value="{{ filter_link }}">{% endif %}
+        {% if filter_ip %}<input type="hidden" name="ip" value="{{ filter_ip }}">{% endif %}
+        {% if group_by_visitor %}<input type="hidden" name="group" value="visitor">{% endif %}
+        {% if sort_key %}<input type="hidden" name="sort" value="{{ sort_key }}"><input type="hidden" name="dir" value="{{ sort_dir }}">{% endif %}
         <label for="page-num-bottom">Jump to page</label>
         <input type="number" id="page-num-bottom" name="page" min="1" max="{{ total_pages }}" value="{{ page }}" aria-label="Page number" style="width:3.5rem;padding:0.35rem 0.5rem;font-size:0.875rem;background:var(--surface);border:1px solid var(--border);color:var(--text);border-radius:4px;text-align:center;">
         <button type="submit">Go</button>
@@ -758,6 +850,9 @@ DASHBOARD_HTML = """
         {% if filter_path %}<input type="hidden" name="path" value="{{ filter_path }}">{% endif %}
         {% for h in filter_hosts %}<input type="hidden" name="host" value="{{ h }}">{% endfor %}
         {% if filter_link %}<input type="hidden" name="link" value="{{ filter_link }}">{% endif %}
+        {% if filter_ip %}<input type="hidden" name="ip" value="{{ filter_ip }}">{% endif %}
+        {% if group_by_visitor %}<input type="hidden" name="group" value="visitor">{% endif %}
+        {% if sort_key %}<input type="hidden" name="sort" value="{{ sort_key }}"><input type="hidden" name="dir" value="{{ sort_dir }}">{% endif %}
         <label for="per-page-bottom">Per page</label>
         <select name="per_page" id="per-page-bottom" onchange="this.form.submit()" aria-label="Results per page">
           {% for n in per_page_options %}
@@ -767,10 +862,7 @@ DASHBOARD_HTML = """
       </form>
     </nav>
     {% endif %}
-    {% else %}
-    <p class="empty">No hits yet.</p>
-    {% endif %}
-  </div>
+      </div>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
   <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js" integrity="sha384-mFKkGiGvT5vo1fEyGCD3hshDdKmW3wzXW/x+fWriYJArD0R3gawT6lMvLboM22c0" crossorigin="anonymous"></script>
   <script>
@@ -980,6 +1072,16 @@ DASHBOARD_HTML = """
       document.querySelectorAll('.data-row').forEach(function(row) {
         row.addEventListener('click', function(e) {
           if (e.target.closest('a, button, input, select, textarea, label, form, .hit-map, .select-col')) return;
+          var href = row.getAttribute('data-href');
+          if (href) {
+            if (window.getSelection && window.getSelection().toString()) return;
+            if (e.ctrlKey || e.metaKey) {
+              window.open(href, '_blank');
+            } else {
+              window.location.href = href;
+            }
+            return;
+          }
           toggleDetail(row.getAttribute('data-id'));
         });
       });
@@ -1375,7 +1477,7 @@ LINKS_HTML = """
       </div>
       {% if links %}
       <table class="links-stats-table">
-        <thead><tr><th>Link</th><th>Host</th><th>Mode</th><th>Total</th><th>Unique IPs</th><th>Last hit</th><th class="links-stats-actions-header" aria-label="Actions"></th></tr></thead>
+        <thead><tr>{{ th_sort('link', 'Link') }}{{ th_sort('host', 'Host') }}{{ th_sort('mode', 'Mode') }}{{ th_sort('total', 'Total') }}{{ th_sort('unique', 'Unique IPs') }}{{ th_sort('location', 'Location', 'Countries of the hits on this link') }}{{ th_sort('last_hit', 'Last hit') }}<th class="links-stats-actions-header" aria-label="Actions"></th></tr></thead>
         <tbody>
           {% for link in links %}
           {% set lp = link.get('path') or '' %}
@@ -1399,6 +1501,7 @@ LINKS_HTML = """
             <td>{% set ls = link.get('settings') or {} %}{% if ls.get('random_actions_enabled') and ls.get('actions') %}random ({{ ls.get('actions')|length }}){% else %}{{ ls.get('mode', 'error') }}{% endif %}</td>
             <td>{{ link.get('total_hits', 0) }}</td>
             <td>{{ link.get('unique_ips', 0) }}</td>
+            <td class="flags" title="{{ link.get('country_isos') }}">{{ flags_cell(link.get('country_isos')) }}</td>
             <td>{{ format_ts_readable(link.get('last_hit'), timezone) }}</td>
             <td class="cell-actions"><a class="action-link" href="/links/{{ link.get('_id') }}">Details</a><a class="action-link" href="/?link={{ link.get('_id') }}">Hits</a></td>
           </tr>
@@ -2848,6 +2951,44 @@ NGINX_HTML = """
 """
 
 
+
+def _looks_like_hostname(s):
+    """True for dotted hostnames like 'secure.z11.de', false for path segments like '.svn'.
+
+    Requires an alphanumeric start so hidden-file paths (.svn/wc.db, .env/...)
+    are not mistaken for hostnames.
+    """
+    s = s.strip().lower()
+    if len(s) > 253 or not s or not s[0].isalnum() or "." not in s or " " in s:
+        return False
+    return all(c.isalnum() or c in ".-" for c in s)
+
+
+def _split_url_input(value):
+    """If value looks like a full URL or host/path, return (host, path); else (None, None).
+
+    Lets users paste a complete URL into the path filter; the host part then
+    narrows the host filter and only the path portion is matched as substring.
+    """
+    from urllib.parse import urlsplit
+
+    v = value.strip()
+    if "://" in v:
+        try:
+            parts = urlsplit(v)
+        except ValueError:
+            return None, None
+        host = (parts.hostname or "").strip().lower()
+        path = parts.path or "/"
+        return host, path
+    if not v.startswith("/") and "/" in v:
+        first, rest = v.split("/", 1)
+        if _looks_like_hostname(first):
+            path = "/" + rest.split("?", 1)[0].split("#", 1)[0]
+            return first.strip().lower(), path
+    return None, None
+
+
 def _parse_filters():
     """Build filter dict from request.args; validated and safe for store."""
     from store import (
@@ -2884,16 +3025,35 @@ def _parse_filters():
     if loc:
         filters["location_substring"] = loc[:FILTER_LOCATION_MAX_LEN]
     path_q = (request.args.get("path") or "").strip()
+    url_host = ""
     if path_q:
-        filters["path_substring"] = path_q[:FILTER_PATH_MAX_LEN]
+        url_host, url_path = _split_url_input(path_q)
+        if url_path is not None:
+            path_q = url_path
+        if path_q:
+            filters["path_substring"] = path_q[:FILTER_PATH_MAX_LEN]
     hosts = request.args.getlist("host")
+    hosts = [h.strip()[:FILTER_HOST_MAX_LEN] for h in hosts if h and h.strip()]
+    if url_host and url_host not in [h.lower() for h in hosts]:
+        hosts.append(url_host[:FILTER_HOST_MAX_LEN])
     if hosts:
-        hosts = [h.strip()[:FILTER_HOST_MAX_LEN] for h in hosts if h and h.strip()][:FILTER_HOST_MAX_ITEMS]
-        if hosts:
-            filters["host_in"] = hosts
-    link_id = request.args.get("link", type=int)
-    if link_id is not None and link_id >= 1:
-        filters["link_id"] = link_id
+        filters["host_in"] = hosts[:FILTER_HOST_MAX_ITEMS]
+    link_raw = (request.args.get("link") or "").strip()
+    if link_raw == "_any":
+        filters["has_link"] = True
+    else:
+        try:
+            link_id = int(link_raw)
+        except (TypeError, ValueError):
+            link_id = 0
+        if link_id >= 1:
+            filters["link_id"] = link_id
+    ip = (request.args.get("ip") or "").strip()
+    if ip and len(ip) <= 45:
+        filters["ip_exact"] = ip
+    no_fp = (request.args.get("no_fp") or "").strip().lower()
+    if no_fp in ("1", "yes", "true", "on"):
+        filters["no_fp"] = True
     return filters
 
 
@@ -2932,16 +3092,29 @@ def _parse_filters_from_form(form):
     if loc:
         filters["location_substring"] = loc[:FILTER_LOCATION_MAX_LEN]
     path_q = (form.get("return_path") or "").strip()
+    url_host = ""
     if path_q:
-        filters["path_substring"] = path_q[:FILTER_PATH_MAX_LEN]
+        url_host, url_path = _split_url_input(path_q)
+        if url_path is not None:
+            path_q = url_path
+        if path_q:
+            filters["path_substring"] = path_q[:FILTER_PATH_MAX_LEN]
     hosts = form.getlist("return_host")
+    hosts = [h.strip()[:FILTER_HOST_MAX_LEN] for h in hosts if h and str(h).strip()]
+    if url_host and url_host not in [h.lower() for h in hosts]:
+        hosts.append(url_host[:FILTER_HOST_MAX_LEN])
     if hosts:
-        hosts = [h.strip()[:FILTER_HOST_MAX_LEN] for h in hosts if h and str(h).strip()][:FILTER_HOST_MAX_ITEMS]
-        if hosts:
-            filters["host_in"] = hosts
-    link_id = form.get("return_link", type=int)
-    if link_id is not None and link_id >= 1:
-        filters["link_id"] = link_id
+        filters["host_in"] = hosts[:FILTER_HOST_MAX_ITEMS]
+    link_raw = (form.get("return_link") or "").strip()
+    if link_raw == "_any":
+        filters["has_link"] = True
+    else:
+        try:
+            link_id = int(link_raw)
+        except (TypeError, ValueError):
+            link_id = 0
+        if link_id >= 1:
+            filters["link_id"] = link_id
     return filters
 
 
@@ -2955,6 +3128,10 @@ def _filter_query_string(
     visitor_fp=None,
     repeat=None,
     sort_visitor=None,
+    group=None,
+    ip=None,
+    sort=None,
+    sort_dir=None,
 ):
     """Build query string for filter params (for pagination links)."""
     from urllib.parse import urlencode
@@ -2979,7 +3156,60 @@ def _filter_query_string(
             params.append(("host", h))
     if link is not None and link != "":
         params.append(("link", link))
+    if ip is not None and ip != "":
+        params.append(("ip", ip))
+    if group is not None and group != "":
+        params.append(("group", group))
+    if sort is not None and sort != "":
+        params.append(("sort", sort))
+        if sort_dir:
+            params.append(("dir", sort_dir))
     return ("&" + urlencode(params)) if params else ""
+
+
+def _parse_sort_args(valid_keys, default_key):
+    """Read sort/dir from the request, falling back to the default key descending."""
+    sort = (request.args.get("sort") or "").strip().lower()
+    sort_dir = (request.args.get("dir") or "").strip().lower()
+    if sort not in valid_keys:
+        sort = default_key
+        sort_dir = "desc"
+    elif sort_dir not in ("asc", "desc"):
+        sort_dir = ""
+    return sort, sort_dir
+
+
+def _make_sort_header(valid_keys, text_cols, default_key):
+    """Build the sort_th(key, label, title) template helper for clickable column headers.
+
+    First click on a column sorts ascending for text columns and descending for
+    numbers/timestamps; clicking the active column toggles its direction.
+    Sorting resets pagination to page 1 via the plain query string.
+    """
+    from urllib.parse import urlencode
+
+    sort, sort_dir = _parse_sort_args(valid_keys, default_key)
+    if sort in valid_keys and sort_dir not in ("asc", "desc"):
+        # no explicit direction: the effective one is the column-type default
+        sort_dir = "asc" if sort in text_cols else "desc"
+
+    def sort_href(key):
+        """URL that sorts by key, toggling direction on the active column."""
+        pairs = []
+        for arg_key in request.args:
+            if arg_key in ("sort", "dir", "page"):
+                continue
+            for v in request.args.getlist(arg_key):
+                pairs.append((arg_key, v))
+        if key == sort:
+            new_dir = "asc" if sort_dir == "desc" else "desc"
+        else:
+            new_dir = "asc" if key in text_cols else "desc"
+        pairs.append(("sort", key))
+        pairs.append(("dir", new_dir))
+        return "?" + urlencode(pairs)
+
+    return sort_href, sort, sort_dir
 
 
 @app.route("/healthz")
@@ -3005,11 +3235,31 @@ def dashboard():
     except (ValueError, TypeError):
         pass
     filters = _parse_filters()
-    total_count = get_hits_count(filters)
+    group_by_visitor = (request.args.get("group") or "").strip().lower() in ("visitor", "visitors", "1")
+    if group_by_visitor:
+        total_count = get_visitor_groups_count(filters)
+    else:
+        total_count = get_hits_count(filters)
     total_pages = max(1, (total_count + per_page - 1) // per_page) if total_count else 1
     page = min(page, total_pages)
     offset = (page - 1) * per_page
-    hits = get_hits(limit=per_page, offset=offset, filters=filters)
+    if group_by_visitor:
+        sort_href, sort_key, sort_dir = _make_sort_header(
+            {"visitor", "ip", "location", "visits", "paths", "first_seen", "last_seen"},
+            text_cols={"visitor", "ip", "location"},
+            default_key="last_seen",
+        )
+        visitor_groups = get_visitor_groups(limit=per_page, offset=offset, filters=filters, sort=sort_key, sort_dir=sort_dir)
+        hits = []
+    else:
+        sort_href, sort_key, sort_dir = _make_sort_header(
+            {"time", "host", "ip", "location", "path", "link", "gpu", "visitor"},
+            text_cols={"host", "ip", "location", "path", "gpu"},
+            default_key="time",
+        )
+        visitor_groups = []
+        explicit_sort = (request.args.get("sort") or "").strip().lower()
+        hits = get_hits(limit=per_page, offset=offset, filters=filters, sort=explicit_sort or None, sort_dir=sort_dir)
     page_geo_points = []
     for h in hits:
         lat, lng = h.get("latitude"), h.get("longitude")
@@ -3029,6 +3279,18 @@ def dashboard():
         deleted = request.args.get("deleted", type=int)
     except (ValueError, TypeError):
         deleted = None
+    from urllib.parse import urlencode
+
+    drill_params = []
+    for key in ("gpu", "fingerprint", "repeat", "location", "path", "link", "per_page"):
+        val = request.args.get(key)
+        if val:
+            drill_params.append((key, val))
+    for host in request.args.getlist("host"):
+        if host.strip():
+            drill_params.append(("host", host.strip()))
+    drill_qs = urlencode(drill_params)
+    drill_prefix = "/?" + (drill_qs + "&" if drill_qs else "")
     cfg = get_config()
     display_tz = (cfg.get("timezone") or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
     filter_gpu = request.args.get("gpu", "")
@@ -3039,6 +3301,7 @@ def dashboard():
     filter_link = request.args.get("link", "")
     filter_visitor_fp = request.args.get("visitor_fp", "")
     filter_repeat = request.args.get("repeat", "")
+    filter_ip = request.args.get("ip", "")
     distinct_hosts = get_distinct_hosts()
     tracked_links = list_tracked_links(sort="newest", limit=1000)
     tracked_links_by_id = {link["_id"]: link for link in tracked_links}
@@ -3052,9 +3315,13 @@ def dashboard():
         visitor_fp=filter_visitor_fp or None,
         repeat=filter_repeat or None,
         sort_visitor=bool(filters.get("sort_by_visitor_fp")),
+        group="visitor" if group_by_visitor else None,
+        ip=filter_ip or None,
+        sort=sort_key if sort_key != ("last_seen" if group_by_visitor else "time") or sort_dir != "desc" else None,
+        sort_dir=sort_dir or None,
     )
     return render_template_string(
-        DASHBOARD_HTML,
+        SORT_TH_MACRO + DASHBOARD_HTML,
         hits=hits,
         count=total_count,
         page=page,
@@ -3066,6 +3333,8 @@ def dashboard():
         domain=ROOT_DOMAIN,
         timezone=display_tz,
         location_str=_location_str,
+        flag_emoji=_flag_emoji,
+        flags_cell=_flags_cell,
         gpu_str=_gpu_str,
         fingerprint_str=_fingerprint_str,
         visitor_display=_visitor_display,
@@ -3076,6 +3345,11 @@ def dashboard():
         filter_fingerprint=filter_fingerprint,
         filter_visitor_fp=filter_visitor_fp,
         filter_repeat=filter_repeat,
+        filter_ip=filter_ip,
+        filter_no_fp=filters.get("no_fp") or None,
+        drill_prefix=drill_prefix,
+        group_by_visitor=group_by_visitor,
+        visitor_groups=visitor_groups,
         filter_location=filter_location,
         filter_path=filter_path,
         filter_hosts=filter_hosts,
@@ -3084,6 +3358,9 @@ def dashboard():
         tracked_links=tracked_links,
         tracked_links_by_id=tracked_links_by_id,
         filter_query_string=filter_query_string,
+        sort_href=sort_href,
+        sort_key=sort_key,
+        sort_dir=sort_dir,
     )
 
 
@@ -3124,7 +3401,7 @@ def _redirect_after_hit_delete(form, deleted: int | None = None):
         location=filters.get("location_substring") or None,
         path=filters.get("path_substring") or None,
         hosts=filters.get("host_in") or None,
-        link=filters.get("link_id") or None,
+        link="_any" if filters.get("has_link") else (filters.get("link_id") or None),
         visitor_fp=visitor_q,
         repeat=repeat_q,
         sort_visitor=bool(filters.get("sort_by_visitor_fp")),
@@ -3179,15 +3456,17 @@ def _render_links_page(created_url: str = "", error: str = ""):
     if selected_host not in hosts:
         selected_host = hosts[0] if hosts else _clean_host_input(ROOT_DOMAIN)
     settings = _effective_action_settings_for_host(cfg, selected_host)
-    sort = (request.args.get("sort") or "newest").strip().lower()
-    if sort not in {key for key, _ in LINK_SORT_OPTIONS}:
-        sort = "newest"
-    links = list_tracked_links(sort=sort)
+    sort_href, sort, sort_dir = _make_sort_header(
+        {"link", "host", "mode", "total", "unique", "location", "last_hit", "newest", "oldest", "hits", "label"},
+        text_cols={"link", "host", "mode", "location", "label"},
+        default_key="newest",
+    )
+    links = list_tracked_links(sort=sort, sort_dir=sort_dir)
     for link in links:
         link["full_url"] = _tracked_link_url(link.get("host"), link.get("path"))
     timezone_name = (cfg.get("timezone") or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
     return render_template_string(
-        LINKS_HTML,
+        SORT_TH_MACRO + LINKS_HTML,
         hosts=hosts,
         selected_host=selected_host,
         settings=settings,
@@ -3195,10 +3474,14 @@ def _render_links_page(created_url: str = "", error: str = ""):
         created_url=created_url,
         error=error,
         sort=sort,
+        sort_href=sort_href,
+        sort_key=sort,
+        sort_dir=sort_dir,
         sort_options=LINK_SORT_OPTIONS,
         status_options=STATUS_OPTIONS,
         timezone=timezone_name,
         format_ts_readable=_format_ts_readable,
+        flags_cell=_flags_cell,
         tracked_link_scheme=_tracked_link_public_scheme(),
         custom_token_max_len=LINK_TOKEN_MAX_LEN,
         max_generated_url_len=ACTION_URL_MAX_LEN,

@@ -6,7 +6,7 @@ import secrets
 import threading
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, or_, text
+from sqlalchemy import func, nulls_last, or_, text
 from sqlalchemy.orm import Session
 
 from config_store import normalize_action_settings
@@ -88,6 +88,8 @@ def _apply_filters(query, filters: dict):
             query = query.filter(Hit.link_id == int(link_id))
         except (TypeError, ValueError):
             pass
+    if filters.get("has_link"):
+        query = query.filter(Hit.link_id.isnot(None))
     link_ids = filters.get("link_id_in")
     if link_ids and len(link_ids) <= FILTER_LINK_MAX_ITEMS:
         normalized_ids = []
@@ -98,6 +100,11 @@ def _apply_filters(query, filters: dict):
                 continue
         if normalized_ids:
             query = query.filter(Hit.link_id.in_(normalized_ids))
+    ip_exact = filters.get("ip_exact")
+    if ip_exact and len(ip_exact) <= 45:
+        query = query.filter(Hit.ip == ip_exact)
+    if filters.get("no_fp"):
+        query = query.filter(Hit.visitor_fp_id.is_(None))
     visitor_fp = filters.get("visitor_fp_id")
     if visitor_fp and len(visitor_fp) <= FILTER_VISITOR_FP_MAX_LEN:
         token = visitor_fp_filter_token(visitor_fp)
@@ -155,6 +162,8 @@ def add_hit(record: dict) -> int:
                 latitude=record.get("latitude"),
                 longitude=record.get("longitude"),
                 city=record.get("city"),
+                country_iso=record.get("country_iso"),
+                provider=record.get("provider"),
                 client_fingerprint=json.dumps(record.get("client_fingerprint") or {})
                 if record.get("client_fingerprint")
                 else None,
@@ -169,16 +178,56 @@ def add_hit(record: dict) -> int:
             s.close()
 
 
-def get_hits(limit: int = 500, offset: int = 0, filters: dict | None = None) -> list:
+HIT_SORT_COLUMNS = {
+    "time": (Hit.created_at,),
+    "host": (func.lower(Hit.host),),
+    "ip": (func.length(Hit.ip), Hit.ip),
+    "location": (func.lower(Hit.location_display),),
+    "path": (Hit.path,),
+    "link": (Hit.link_id,),
+    "gpu": (func.lower(func.json_extract(Hit.client_fingerprint, "$.webgl_renderer")),),
+    "visitor": (Hit.visitor_fp_id,),
+}
+HIT_SORT_DEFAULT = "time"
+
+
+def _apply_ordering(query, columns: dict, default_key: str, sort: str | None, sort_dir: str | None, tiebreak=None):
+    """Apply whitelisted column ordering. Falls back to the default key descending.
+
+    ``tiebreak`` is a tuple of columns appended for a stable order when the
+    chosen key is not the default key (which already implies that order).
+    """
+    key = (sort or "").strip().lower()
+    if key not in columns:
+        key = default_key
+        direction_desc = True
+    else:
+        direction_desc = (sort_dir or "").strip().lower() != "asc"
+    for col in columns[key]:
+        ordered = col.desc() if direction_desc else col.asc()
+        query = query.order_by(nulls_last(ordered))
+    if tiebreak and key != default_key:
+        for col in tiebreak:
+            query = query.order_by(col.desc())
+    return query
+
+
+def get_hits(
+    limit: int = 500,
+    offset: int = 0,
+    filters: dict | None = None,
+    sort: str | None = None,
+    sort_dir: str | None = None,
+) -> list:
     s = _session()
     try:
         _ensure_db()
         q = s.query(Hit)
         q = _apply_filters(q, filters or {})
-        if filters and filters.get("sort_by_visitor_fp"):
-            q = q.order_by(Hit.visitor_fp_id.asc(), Hit.created_at.desc())
+        if sort or not (filters and filters.get("sort_by_visitor_fp")):
+            q = _apply_ordering(q, HIT_SORT_COLUMNS, HIT_SORT_DEFAULT, sort, sort_dir, tiebreak=(Hit.created_at,))
         else:
-            q = q.order_by(Hit.created_at.desc())
+            q = q.order_by(Hit.visitor_fp_id.asc(), Hit.created_at.desc())
         rows = q.offset(offset).limit(limit).all()
         return [h.to_dict() for h in rows]
     finally:
@@ -204,6 +253,89 @@ def get_distinct_hosts(limit: int = 100) -> list[str]:
         _ensure_db()
         rows = s.query(Hit.host).filter(Hit.host.isnot(None), Hit.host != "").distinct().limit(limit).all()
         return [r[0].strip() for r in rows if r[0] and r[0].strip()]
+    finally:
+        s.close()
+
+
+def get_visitor_groups(
+    limit: int = 500,
+    offset: int = 0,
+    filters: dict | None = None,
+    sort: str | None = None,
+    sort_dir: str | None = None,
+) -> list:
+    """Aggregate hits into one row per visitor.
+
+    The group key is the visitor fingerprint when present, otherwise the
+    client IP (scanner hits without JS fingerprint still aggregate).
+    Returns dicts with group stats; ``visitor_fp_id`` is only set for
+    fingerprint-based groups.
+    """
+    s = _session()
+    try:
+        _ensure_db()
+        key = func.coalesce(Hit.visitor_fp_id, Hit.ip).label("gkey")
+        q = s.query(
+            key,
+            func.max(Hit.visitor_fp_id).label("visitor_fp_id"),
+            func.max(Hit.ip).label("ip"),
+            func.count(Hit.id).label("visits"),
+            func.min(Hit.created_at).label("first_seen"),
+            func.max(Hit.created_at).label("last_seen"),
+            func.count(func.distinct(Hit.ip)).label("ip_count"),
+            func.count(func.distinct(Hit.path)).label("path_count"),
+            func.max(Hit.id).label("latest_hit_id"),
+            func.group_concat(Hit.country_iso.distinct()).label("country_isos"),
+        )
+        q = _apply_filters(q, filters or {})
+        q = q.group_by(key)
+        group_sort_columns = {
+            "visitor": (func.max(Hit.visitor_fp_id),),
+            "ip": (func.length(func.max(Hit.ip)), func.max(Hit.ip)),
+            "location": (func.group_concat(Hit.country_iso.distinct()),),
+            "visits": (func.count(Hit.id),),
+            "paths": (func.count(func.distinct(Hit.path)),),
+            "first_seen": (func.min(Hit.created_at),),
+            "last_seen": (func.max(Hit.created_at),),
+        }
+        q = _apply_ordering(q, group_sort_columns, "last_seen", sort, sort_dir, tiebreak=(func.max(Hit.created_at),))
+        rows = q.offset(offset).limit(limit).all()
+        latest_ids = [r.latest_hit_id for r in rows if r.latest_hit_id]
+        providers = {}
+        if latest_ids:
+            for hit_id, provider in s.query(Hit.id, Hit.provider).filter(Hit.id.in_(latest_ids)).all():
+                providers[hit_id] = provider
+        out = []
+        for r in rows:
+            out.append(
+                {
+                    "visitor_fp_id": r.visitor_fp_id or "",
+                    "ip": r.ip or "",
+                    "visits": r.visits,
+                    "first_seen": r.first_seen.isoformat() + "Z" if r.first_seen else None,
+                    "last_seen": r.last_seen.isoformat() + "Z" if r.last_seen else None,
+                    "ip_count": r.ip_count,
+                    "path_count": r.path_count,
+                    "latest_hit_id": r.latest_hit_id,
+                    "country_isos": r.country_isos or "",
+                    "provider": providers.get(r.latest_hit_id) or "",
+                }
+            )
+        return out
+    finally:
+        s.close()
+
+
+def get_visitor_groups_count(filters: dict | None = None) -> int:
+    """Number of distinct visitor groups (for pagination)."""
+    s = _session()
+    try:
+        _ensure_db()
+        key = func.coalesce(Hit.visitor_fp_id, Hit.ip).label("gkey")
+        q = s.query(key)
+        q = _apply_filters(q, filters or {})
+        sub = q.group_by(key).subquery()
+        return s.query(func.count()).select_from(sub).scalar() or 0
     finally:
         s.close()
 
@@ -395,7 +527,7 @@ def get_hit_capture_context(hit_id: int) -> dict | None:
         s.close()
 
 
-def list_tracked_links(sort: str = "newest", limit: int = 500, offset: int = 0) -> list[dict]:
+def list_tracked_links(sort: str = "newest", limit: int = 500, offset: int = 0, sort_dir: str | None = None) -> list[dict]:
     """List links with aggregate stats without loading hit rows into Python."""
     _ensure_db()
     sort = (sort or "newest").strip().lower()
@@ -407,23 +539,49 @@ def list_tracked_links(sort: str = "newest", limit: int = 500, offset: int = 0) 
         unique_ips = func.count(func.distinct(Hit.ip)).label("unique_ips")
         first_hit = func.min(Hit.created_at).label("first_hit")
         last_hit = func.max(Hit.created_at).label("last_hit")
+        link_isos = func.group_concat(Hit.country_iso.distinct()).label("link_isos")
         q = (
-            s.query(TrackedLink, total_hits, unique_ips, first_hit, last_hit)
+            s.query(TrackedLink, total_hits, unique_ips, first_hit, last_hit, link_isos)
             .outerjoin(Hit, Hit.link_id == TrackedLink.id)
             .group_by(TrackedLink.id)
         )
-        sort_map = {
-            "newest": TrackedLink.created_at.desc(),
-            "oldest": TrackedLink.created_at.asc(),
-            "hits": total_hits.desc(),
-            "last_hit": last_hit.desc(),
-            "host": TrackedLink.host.asc(),
-            "label": TrackedLink.label.asc(),
+        # keys with a fixed direction (creation time) plus column keys that
+        # follow sort_dir; direction default for column keys is descending
+        # for numbers/timestamps and ascending for text, enforced by callers
+        fixed = {
+            "newest": (TrackedLink.created_at.desc(),),
+            "oldest": (TrackedLink.created_at.asc(),),
         }
-        q = q.order_by(sort_map.get(sort, TrackedLink.created_at.desc()))
+        column_map = {
+            "hits": (total_hits,),
+            "total": (total_hits,),
+            "unique": (unique_ips,),
+            "last_hit": (last_hit,),
+            "host": (func.lower(TrackedLink.host),),
+            "label": (func.lower(func.coalesce(TrackedLink.label, "")),),
+            "link": (func.lower(func.coalesce(TrackedLink.label, "")),),
+            "mode": (func.lower(func.json_extract(TrackedLink.settings, "$.mode")),),
+            "location": (func.group_concat(Hit.country_iso.distinct()),),
+        }
+        if sort in fixed:
+            for clause in fixed[sort]:
+                q = q.order_by(clause)
+        elif sort in column_map:
+            text_keys = {"host", "label", "link", "mode", "location"}
+            explicit_dir = (sort_dir or "").strip().lower() in ("asc", "desc")
+            if explicit_dir:
+                desc = sort_dir.strip().lower() == "desc"
+            else:
+                desc = sort not in text_keys
+            for col in column_map[sort]:
+                q = q.order_by(nulls_last(col.desc() if desc else col.asc()))
+            if sort not in ("last_hit",):
+                q = q.order_by(nulls_last(last_hit.desc()))
+        else:
+            q = q.order_by(TrackedLink.created_at.desc())
         rows = q.offset(offset).limit(limit).all()
         out = []
-        for link, hits, ips, first, last in rows:
+        for link, hits, ips, first, last, isos in rows:
             out.append(
                 _link_to_dict(
                     link,
@@ -432,6 +590,7 @@ def list_tracked_links(sort: str = "newest", limit: int = 500, offset: int = 0) 
                         "unique_ips": int(ips or 0),
                         "first_hit": first.isoformat() + "Z" if first else None,
                         "last_hit": last.isoformat() + "Z" if last else None,
+                        "country_isos": isos or "",
                     },
                 )
             )

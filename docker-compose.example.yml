@@ -34,11 +34,14 @@ services:
       - HIT_RETENTION_DAYS=${HIT_RETENTION_DAYS:-0}
       - TRAP_UPSTREAM=${TRAP_UPSTREAM:-honey:4040}
       - GEOIP2_DB=/data/GeoLite2-City.mmdb
+      - GEOIP2_ASN_DB=/data/GeoLite2-ASN.mmdb
       - MEDIA_DIR=/media
     volumes:
       - ./data:/data
       # Optional: mount MaxMind GeoLite2-City (download from https://dev.maxmind.com/geoip/geolite2-free-geolocation-data)
       # - ./GeoLite2-City.mmdb:/data/GeoLite2-City.mmdb:ro
+      # Optional: mount MaxMind GeoLite2-ASN for provider (ISP/org) display
+      # - ./GeoLite2-ASN.mmdb:/data/GeoLite2-ASN.mmdb:ro
       - ./media:/media
     security_opt:
       - no-new-privileges:true

@@ -56,6 +56,8 @@ def init_db() -> None:
         # This is a SQL column type, not a hard-coded credential.
         "capture_token": "VARCHAR(128)",  # nosec B105
         "visitor_fp_id": "VARCHAR(64)",
+        "country_iso": "VARCHAR(2)",
+        "provider": "VARCHAR(255)",
     }
     with engine.begin() as conn:
         for name, sql_type in missing_columns.items():
