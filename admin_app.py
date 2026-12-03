@@ -2936,6 +2936,44 @@ NGINX_HTML = """
 """
 
 
+
+def _looks_like_hostname(s):
+    """True for dotted hostnames like 'secure.z11.de', false for path segments like '.svn'.
+
+    Requires an alphanumeric start so hidden-file paths (.svn/wc.db, .env/...)
+    are not mistaken for hostnames.
+    """
+    s = s.strip().lower()
+    if len(s) > 253 or not s or not s[0].isalnum() or "." not in s or " " in s:
+        return False
+    return all(c.isalnum() or c in ".-" for c in s)
+
+
+def _split_url_input(value):
+    """If value looks like a full URL or host/path, return (host, path); else (None, None).
+
+    Lets users paste a complete URL into the path filter; the host part then
+    narrows the host filter and only the path portion is matched as substring.
+    """
+    from urllib.parse import urlsplit
+
+    v = value.strip()
+    if "://" in v:
+        try:
+            parts = urlsplit(v)
+        except ValueError:
+            return None, None
+        host = (parts.hostname or "").strip().lower()
+        path = parts.path or "/"
+        return host, path
+    if not v.startswith("/") and "/" in v:
+        first, rest = v.split("/", 1)
+        if _looks_like_hostname(first):
+            path = "/" + rest.split("?", 1)[0].split("#", 1)[0]
+            return first.strip().lower(), path
+    return None, None
+
+
 def _parse_filters():
     """Build filter dict from request.args; validated and safe for store."""
     from store import (
@@ -2972,13 +3010,19 @@ def _parse_filters():
     if loc:
         filters["location_substring"] = loc[:FILTER_LOCATION_MAX_LEN]
     path_q = (request.args.get("path") or "").strip()
+    url_host = ""
     if path_q:
-        filters["path_substring"] = path_q[:FILTER_PATH_MAX_LEN]
+        url_host, url_path = _split_url_input(path_q)
+        if url_path is not None:
+            path_q = url_path
+        if path_q:
+            filters["path_substring"] = path_q[:FILTER_PATH_MAX_LEN]
     hosts = request.args.getlist("host")
+    hosts = [h.strip()[:FILTER_HOST_MAX_LEN] for h in hosts if h and h.strip()]
+    if url_host and url_host not in [h.lower() for h in hosts]:
+        hosts.append(url_host[:FILTER_HOST_MAX_LEN])
     if hosts:
-        hosts = [h.strip()[:FILTER_HOST_MAX_LEN] for h in hosts if h and h.strip()][:FILTER_HOST_MAX_ITEMS]
-        if hosts:
-            filters["host_in"] = hosts
+        filters["host_in"] = hosts[:FILTER_HOST_MAX_ITEMS]
     link_id = request.args.get("link", type=int)
     if link_id is not None and link_id >= 1:
         filters["link_id"] = link_id
@@ -3026,13 +3070,19 @@ def _parse_filters_from_form(form):
     if loc:
         filters["location_substring"] = loc[:FILTER_LOCATION_MAX_LEN]
     path_q = (form.get("return_path") or "").strip()
+    url_host = ""
     if path_q:
-        filters["path_substring"] = path_q[:FILTER_PATH_MAX_LEN]
+        url_host, url_path = _split_url_input(path_q)
+        if url_path is not None:
+            path_q = url_path
+        if path_q:
+            filters["path_substring"] = path_q[:FILTER_PATH_MAX_LEN]
     hosts = form.getlist("return_host")
+    hosts = [h.strip()[:FILTER_HOST_MAX_LEN] for h in hosts if h and str(h).strip()]
+    if url_host and url_host not in [h.lower() for h in hosts]:
+        hosts.append(url_host[:FILTER_HOST_MAX_LEN])
     if hosts:
-        hosts = [h.strip()[:FILTER_HOST_MAX_LEN] for h in hosts if h and str(h).strip()][:FILTER_HOST_MAX_ITEMS]
-        if hosts:
-            filters["host_in"] = hosts
+        filters["host_in"] = hosts[:FILTER_HOST_MAX_ITEMS]
     link_id = form.get("return_link", type=int)
     if link_id is not None and link_id >= 1:
         filters["link_id"] = link_id

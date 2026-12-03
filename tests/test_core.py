@@ -203,3 +203,34 @@ def test_ip_drilldown_excludes_fingerprinted_hits():
         # und der scanner-hit erscheint, der browser-hit nicht
         assert "/scanner" in body_ip
         assert "/browser" not in body_ip
+
+
+def test_path_filter_accepts_full_url():
+    store.delete_all()
+    store.add_hit({"ip": "203.0.113.8", "host": "secure.z11.de", "path": "/files/employee-directory-2026.csv", "method": "GET"})
+    store.add_hit({"ip": "203.0.113.9", "host": "other.z11.de", "path": "/files/employee-directory-2026.csv", "method": "GET"})
+    with admin_app.app.test_client() as client:
+        # full url: host and path are extracted, only the matching host shows
+        resp = client.get("/?path=https://secure.z11.de/files/employee-directory-2026.csv", headers=_basic_auth())
+        assert resp.status_code == 200
+        assert b"203.0.113.8" in resp.data
+        assert b"203.0.113.9" not in resp.data
+        # bare path still works as before and matches across hosts
+        resp2 = client.get("/?path=/files/employee-directory-2026.csv", headers=_basic_auth())
+        assert b"203.0.113.8" in resp2.data
+        assert b"203.0.113.9" in resp2.data
+        # schemeless host/path form also splits
+        resp3 = client.get("/?path=secure.z11.de/files/employee-directory-2026.csv", headers=_basic_auth())
+        assert b"203.0.113.8" in resp3.data
+        assert b"203.0.113.9" not in resp3.data
+
+
+def test_split_url_input():
+    assert admin_app._split_url_input("https://secure.z11.de/files/x.csv") == ("secure.z11.de", "/files/x.csv")
+    assert admin_app._split_url_input("secure.z11.de/files/x.csv") == ("secure.z11.de", "/files/x.csv")
+    assert admin_app._split_url_input("https://secure.z11.de/files/x.csv?a=1#f") == ("secure.z11.de", "/files/x.csv")
+    assert admin_app._split_url_input("/plain/path") == (None, None)
+    assert admin_app._split_url_input("justtext") == (None, None)
+    # hidden-file scanner paths must stay path substrings, not hostnames
+    assert admin_app._split_url_input(".svn/wc.db") == (None, None)
+    assert admin_app._split_url_input(".env.local") == (None, None)
