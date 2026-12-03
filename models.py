@@ -34,6 +34,7 @@ class Hit(Base):
     latitude = Column(Float, nullable=True)
     longitude = Column(Float, nullable=True)
     city = Column(String(255), nullable=True)
+    country_iso = Column(String(2), nullable=True)  # ISO 3166-1 alpha-2 from GeoIP2
     created_at = Column(DateTime, default=_utc_now_naive)
     client_fingerprint = Column(Text, nullable=True)  # JSON
     visitor_fp_id = Column(String(64), nullable=True, index=True)
@@ -56,6 +57,7 @@ class Hit(Base):
             "latitude": self.latitude,
             "longitude": self.longitude,
             "city": self.city,
+            "country_iso": self.country_iso,
             "client_fingerprint": json.loads(self.client_fingerprint) if self.client_fingerprint else {},
             "visitor_fp_id": self.visitor_fp_id,
             "link_id": self.link_id,

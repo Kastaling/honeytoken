@@ -83,6 +83,10 @@ def get_lat_lng_city(ip: str) -> dict[str, Any] | None:
     if getattr(r, "country", None) and getattr(r.country, "name", None):
         country = (r.country.name or "").strip() or None
 
+    country_iso = None
+    if getattr(r, "country", None) and getattr(r.country, "iso_code", None):
+        country_iso = (r.country.iso_code or "").strip() or None
+
     # Fallback for display: city, then region, then country
     name_primary = city or region or country
 
@@ -102,5 +106,6 @@ def get_lat_lng_city(ip: str) -> dict[str, Any] | None:
         "city": name_primary,
         "region": region,
         "country": country,
+        "country_iso": country_iso,
         "location_display": location_display,
     }

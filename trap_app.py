@@ -300,6 +300,7 @@ def catch_all(path):
         "latitude": geo.get("latitude") if geo else None,
         "longitude": geo.get("longitude") if geo else None,
         "city": geo.get("city") if geo else None,
+        "country_iso": geo.get("country_iso") if geo else None,
         "location_display": geo.get("location_display") if geo else None,
         "location": (
             {"city": geo.get("city"), "region": geo.get("region"), "country": geo.get("country")} if geo else {}
