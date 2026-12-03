@@ -386,6 +386,8 @@ DASHBOARD_HTML = """
     .visitor { font-family: ui-monospace, monospace; font-size: 0.75rem; }
     .visitor a { color: var(--green); text-decoration: none; }
     .visitor a:hover { text-decoration: underline; }
+    .drill { color: var(--text); text-decoration: none; white-space: nowrap; }
+    .drill:hover { text-decoration: underline; }
     .ts { color: var(--muted); white-space: nowrap; font-size: 0.8rem; }
     .empty { color: var(--muted); padding: 3rem; text-align: center; }
     .expand { cursor: pointer; color: var(--accent); font-size: 0.8rem; user-select: none; }
@@ -663,7 +665,7 @@ DASHBOARD_HTML = """
           <td>{{ g.get('path_count') }}</td>
           <td class="ts" title="{{ timezone }}">{{ format_ts_readable(g.get('first_seen'), timezone) }}</td>
           <td class="ts" title="{{ timezone }}">{{ format_ts_readable(g.get('last_seen'), timezone) }}</td>
-          <td>{% if g.get('visitor_fp_id') %}<a href="/?visitor_fp={{ g.get('visitor_fp_id') }}&sort_visitor=1">hits</a>{% else %}<a href="/?ip={{ g.get('ip') }}">hits</a>{% endif %}</td>
+          <td>{% if g.get('visitor_fp_id') %}<a class="drill" href="/?visitor_fp={{ g.get('visitor_fp_id') }}&sort_visitor=1">hits ({{ g.get('visits') }})</a>{% else %}<a class="drill" href="/?ip={{ g.get('ip') }}">hits ({{ g.get('visits') }})</a>{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>
