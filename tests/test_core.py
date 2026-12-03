@@ -147,7 +147,7 @@ def test_country_flags_in_grouping_hits_and_links():
         body = client.get("/?group=visitor", headers=_basic_auth()).data.decode()
         assert nl_flag in body
         assert de_flag in body
-        assert 'data-href="/?ip=203.0.113.8"' in body
+        assert 'data-href="/?ip=203.0.113.8&amp;no_fp=1"' in body
         # hits list: flag in the location cell
         body_hits = client.get("/", headers=_basic_auth()).data.decode()
         assert nl_flag in body_hits
@@ -160,3 +160,46 @@ def test_country_flags_in_grouping_hits_and_links():
         store.add_hit({"ip": "203.0.113.8", "host": "example.com", "path": link["path"], "method": "GET", "country_iso": "NL", "link_id": link["_id"]})
         body_links = client.get("/links", headers=_basic_auth()).data.decode()
         assert nl_flag in body_links
+
+
+def test_provider_display_in_hits_and_grouping():
+    store.delete_all()
+    store.add_hit({"ip": "203.0.113.8", "host": "example.com", "path": "/x", "method": "GET", "provider": "SCANNER-AS Example"})
+    with admin_app.app.test_client() as client:
+        body = client.get("/", headers=_basic_auth()).data.decode()
+        assert "SCANNER-AS Example" in body
+        body_groups = client.get("/?group=visitor", headers=_basic_auth()).data.decode()
+        assert "SCANNER-AS Example" in body_groups
+
+
+def test_ip_drilldown_excludes_fingerprinted_hits():
+    store.delete_all()
+    fp = "cd" * 32
+    store.add_hit({"ip": "203.0.113.8", "host": "example.com", "path": "/scanner", "method": "GET"})
+    hid = store.add_hit({"ip": "203.0.113.8", "host": "example.com", "path": "/browser", "method": "GET"})
+    from db import get_session
+    from models import Hit
+    sess = get_session()
+    try:
+        hit = sess.query(Hit).filter(Hit.id == hid).first()
+        hit.visitor_fp_id = fp
+        sess.commit()
+    finally:
+        sess.close()
+
+    # ohne no_fp zeigt der ip-filter beide hits der gleichen ip
+    assert store.get_hits_count({"ip_exact": "203.0.113.8"}) == 2
+    # mit no_fp nur noch der scanner-hit ohne fingerprint
+    assert store.get_hits_count({"ip_exact": "203.0.113.8", "no_fp": True}) == 1
+
+    with admin_app.app.test_client() as client:
+        # drilldown aus der gruppenansicht behaelt aktive filter (hier: link)
+        body = client.get("/?group=visitor&path=scanner", headers=_basic_auth()).data.decode()
+        assert "path=scanner" in body.split('data-href="')[1].split('"')[0] if 'data-href="' in body else False
+        # filter-form behaelt den ip-filter beim absenden
+        body_ip = client.get("/?ip=203.0.113.8&no_fp=1", headers=_basic_auth()).data.decode()
+        assert '<input type="hidden" name="ip" value="203.0.113.8">' in body_ip
+        assert '<input type="hidden" name="no_fp" value="1">' in body_ip
+        # und der scanner-hit erscheint, der browser-hit nicht
+        assert "/scanner" in body_ip
+        assert "/browser" not in body_ip

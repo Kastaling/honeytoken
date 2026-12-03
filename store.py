@@ -101,6 +101,8 @@ def _apply_filters(query, filters: dict):
     ip_exact = filters.get("ip_exact")
     if ip_exact and len(ip_exact) <= 45:
         query = query.filter(Hit.ip == ip_exact)
+    if filters.get("no_fp"):
+        query = query.filter(Hit.visitor_fp_id.is_(None))
     visitor_fp = filters.get("visitor_fp_id")
     if visitor_fp and len(visitor_fp) <= FILTER_VISITOR_FP_MAX_LEN:
         token = visitor_fp_filter_token(visitor_fp)
@@ -159,6 +161,7 @@ def add_hit(record: dict) -> int:
                 longitude=record.get("longitude"),
                 city=record.get("city"),
                 country_iso=record.get("country_iso"),
+                provider=record.get("provider"),
                 client_fingerprint=json.dumps(record.get("client_fingerprint") or {})
                 if record.get("client_fingerprint")
                 else None,
@@ -239,6 +242,11 @@ def get_visitor_groups(limit: int = 500, offset: int = 0, filters: dict | None =
         q = _apply_filters(q, filters or {})
         q = q.group_by(key).order_by(func.max(Hit.created_at).desc())
         rows = q.offset(offset).limit(limit).all()
+        latest_ids = [r.latest_hit_id for r in rows if r.latest_hit_id]
+        providers = {}
+        if latest_ids:
+            for hit_id, provider in s.query(Hit.id, Hit.provider).filter(Hit.id.in_(latest_ids)).all():
+                providers[hit_id] = provider
         out = []
         for r in rows:
             out.append(
@@ -252,6 +260,7 @@ def get_visitor_groups(limit: int = 500, offset: int = 0, filters: dict | None =
                     "path_count": r.path_count,
                     "latest_hit_id": r.latest_hit_id,
                     "country_isos": r.country_isos or "",
+                    "provider": providers.get(r.latest_hit_id) or "",
                 }
             )
         return out

@@ -46,6 +46,7 @@ Keep the admin port off the public internet. For Tailscale MagicDNS, set `ADMIN_
 | `TRAP_PORT` / `ADMIN_PORT` | Ports (defaults: 4040, 4090) |
 | `TRAP_UPSTREAM` | Host:port for generated nginx config (default: `honey:4040`) |
 | `GEOIP2_DB` | Path to GeoLite2-City.mmdb for lat/lng and city (optional) |
+| `GEOIP2_ASN_DB` | Path to GeoLite2-ASN.mmdb for provider/ISP names (optional) |
 | `DATABASE_URL` | SQLAlchemy URL (default: `sqlite:///$DATA_DIR/honey.db`) |
 | `MEDIA_DIR` | Folder for local media files (default: `/media`) |
 | `HIT_RETENTION_DAYS` | Automatically delete older hits; `0` keeps them indefinitely |

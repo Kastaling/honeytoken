@@ -408,6 +408,7 @@ DASHBOARD_HTML = """
     .visitor a:hover { text-decoration: underline; }
     .drill { color: var(--text); text-decoration: none; white-space: nowrap; }
     .flags { font-size: 1rem; white-space: nowrap; }
+    .provider { display: block; font-size: 0.68rem; color: var(--muted); font-family: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 150px; }
     .drill:hover { text-decoration: underline; }
     .ts { color: var(--muted); white-space: nowrap; font-size: 0.8rem; }
     .empty { color: var(--muted); padding: 3rem; text-align: center; }
@@ -595,6 +596,8 @@ DASHBOARD_HTML = """
       <form method="get" action="" id="filters-form">
         <input type="hidden" name="page" value="1">
         <input type="hidden" name="per_page" value="{{ per_page }}">
+        {% if filter_ip %}<input type="hidden" name="ip" value="{{ filter_ip }}">{% endif %}
+        {% if filter_no_fp %}<input type="hidden" name="no_fp" value="1">{% endif %}
         <div class="filters-row">
           <div class="filter-group">
             <label for="filter-gpu">GPU detected</label>
@@ -670,7 +673,7 @@ DASHBOARD_HTML = """
         <tr>
           <th>Visitor</th>
           <th>IP</th>
-          <th title="Countries of the hits of this visitor">Flags</th>
+          <th title="Countries of the hits of this visitor">Location</th>
           <th title="Number of hits from this visitor">Visits</th>
           <th title="Distinct paths requested">Paths</th>
           <th title="{{ timezone }}">First seen</th>
@@ -680,10 +683,10 @@ DASHBOARD_HTML = """
       </thead>
       <tbody>
         {% for g in visitor_groups %}
-        {% if g.get('visitor_fp_id') %}{% set drill_href = '/?visitor_fp=' + g.get('visitor_fp_id') + '&sort_visitor=1' %}{% else %}{% set drill_href = '/?ip=' + g.get('ip', '') %}{% endif %}
+        {% if g.get('visitor_fp_id') %}{% set drill_href = drill_prefix + 'visitor_fp=' + g.get('visitor_fp_id') + '&sort_visitor=1' %}{% else %}{% set drill_href = drill_prefix + 'ip=' + g.get('ip', '') + '&no_fp=1' %}{% endif %}
         <tr class="data-row" data-href="{{ drill_href }}">
           <td class="visitor" title="{{ g.get('visitor_fp_id') or 'no fingerprint' }}">{% if g.get('visitor_fp_id') %}{{ g.get('visitor_fp_id')[:12] }}{% else %}no fingerprint{% endif %}</td>
-          <td class="ip">{{ g.get('ip', '') }}{% if g.get('ip_count', 0) > 1 %} (+{{ g.get('ip_count') - 1 }}){% endif %}</td>
+          <td class="ip">{{ g.get('ip', '') }}{% if g.get('ip_count', 0) > 1 %} (+{{ g.get('ip_count') - 1 }}){% endif %}{% if g.get('provider') %}<span class="provider" title="{{ g.get('provider') }}">{{ g.get('provider')[:32] }}</span>{% endif %}</td>
           <td class="flags" title="{{ g.get('country_isos') }}">{{ flags_cell(g.get('country_isos')) }}</td>
           <td>{{ g.get('visits') }}</td>
           <td>{{ g.get('path_count') }}</td>
@@ -736,7 +739,7 @@ DASHBOARD_HTML = """
           <td class="select-col"><input type="checkbox" class="row-select" name="hit_id" value="{{ h.get('_id') }}" form="bulk-delete-form" aria-label="Select hit {{ h.get('_id') }}"></td>
           <td class="ts" title="{{ timezone }}">{{ format_ts_readable(h.get('_ts'), timezone) }}</td>
           <td>{% set hd = host_display(h) %}<span class="{{ hd[1] }}" title="{{ hd[0] }}">{{ hd[0] }}</span></td>
-          <td class="ip">{{ h.get('ip', '') }}</td>
+          <td class="ip">{{ h.get('ip', '') }}{% if h.get('provider') %}<span class="provider" title="{{ h.get('provider') }}">{{ h.get('provider')[:32] }}</span>{% endif %}</td>
           <td class="location">{% set fl = flag_emoji(h.get('country_iso')) %}{% if fl %}{{ fl}} {% endif %}{{ location_str(h) }}</td>
           <td class="path" title="{{ h.get('path', '') }}">{{ h.get('path', '') }}</td>
           <td>{% set link = tracked_links_by_id.get(h.get('link_id')) %}{% if link %}<a href="/links/{{ link.get('_id') }}">{{ link.get('label') or link.get('token') }}</a>{% else %}—{% endif %}</td>
@@ -1459,7 +1462,7 @@ LINKS_HTML = """
       </div>
       {% if links %}
       <table class="links-stats-table">
-        <thead><tr><th>Link</th><th>Host</th><th>Mode</th><th>Total</th><th>Unique IPs</th><th title="Countries of the hits on this link">Flags</th><th>Last hit</th><th class="links-stats-actions-header" aria-label="Actions"></th></tr></thead>
+        <thead><tr><th>Link</th><th>Host</th><th>Mode</th><th>Total</th><th>Unique IPs</th><th title="Countries of the hits on this link">Location</th><th>Last hit</th><th class="links-stats-actions-header" aria-label="Actions"></th></tr></thead>
         <tbody>
           {% for link in links %}
           {% set lp = link.get('path') or '' %}
@@ -2982,6 +2985,9 @@ def _parse_filters():
     ip = (request.args.get("ip") or "").strip()
     if ip and len(ip) <= 45:
         filters["ip_exact"] = ip
+    no_fp = (request.args.get("no_fp") or "").strip().lower()
+    if no_fp in ("1", "yes", "true", "on"):
+        filters["no_fp"] = True
     return filters
 
 
@@ -3132,6 +3138,18 @@ def dashboard():
         deleted = request.args.get("deleted", type=int)
     except (ValueError, TypeError):
         deleted = None
+    from urllib.parse import urlencode
+
+    drill_params = []
+    for key in ("gpu", "fingerprint", "repeat", "location", "path", "link", "per_page"):
+        val = request.args.get(key)
+        if val:
+            drill_params.append((key, val))
+    for host in request.args.getlist("host"):
+        if host.strip():
+            drill_params.append(("host", host.strip()))
+    drill_qs = urlencode(drill_params)
+    drill_prefix = "/?" + (drill_qs + "&" if drill_qs else "")
     cfg = get_config()
     display_tz = (cfg.get("timezone") or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
     filter_gpu = request.args.get("gpu", "")
@@ -3185,6 +3203,8 @@ def dashboard():
         filter_visitor_fp=filter_visitor_fp,
         filter_repeat=filter_repeat,
         filter_ip=filter_ip,
+        filter_no_fp=filters.get("no_fp") or None,
+        drill_prefix=drill_prefix,
         group_by_visitor=group_by_visitor,
         visitor_groups=visitor_groups,
         filter_location=filter_location,

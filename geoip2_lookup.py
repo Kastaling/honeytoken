@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 _GEOIP_READER = None
+_GEOIP_ASN_READER = None
 logger = logging.getLogger(__name__)
 
 
@@ -109,3 +110,39 @@ def get_lat_lng_city(ip: str) -> dict[str, Any] | None:
         "country_iso": country_iso,
         "location_display": location_display,
     }
+
+def _get_asn_reader():
+    """Lazy reader for the optional GeoLite2-ASN database (provider lookup)."""
+    global _GEOIP_ASN_READER
+    if _GEOIP_ASN_READER is not None:
+        return _GEOIP_ASN_READER
+    path = os.environ.get("GEOIP2_ASN_DB", "").strip()
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        import geoip2.database
+
+        _GEOIP_ASN_READER = geoip2.database.Reader(path)
+        return _GEOIP_ASN_READER
+    except Exception:
+        logger.exception("Unable to open GeoLite2-ASN database: %s", path)
+        return None
+
+
+def get_asn_org(ip: str) -> str | None:
+    """Return the autonomous system organization (provider) for an IP, or None."""
+    ip = _normalize_ip(ip)
+    if ip is None:
+        return None
+    reader = _get_asn_reader()
+    if not reader:
+        return None
+    try:
+        r = reader.asn(ip)
+    except Exception:
+        logger.debug("GeoLite2-ASN lookup failed for supplied address", exc_info=True)
+        return None
+    org = getattr(r, "autonomous_system_organization", None)
+    if org is None:
+        return None
+    return (str(org) or "").strip() or None
