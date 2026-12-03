@@ -261,3 +261,71 @@ def test_has_link_filter_hides_scanner_noise():
         # ohne filter weiterhin beide sichtbar
         resp_all = client.get("/", headers=_basic_auth())
         assert b"198.51.100.7" in resp_all.data
+
+
+
+def test_hits_sortable_columns():
+    store.delete_all()
+    store.add_hit({"ip": "198.51.100.1", "host": "zzz.example.com", "path": "/aaa", "method": "GET", "location_display": "Berlin"})
+    store.add_hit({"ip": "203.0.113.2", "host": "aaa.example.com", "path": "/zzz", "method": "GET", "location_display": "Amsterdam"})
+    with admin_app.app.test_client() as client:
+        # hosts stehen auch im filter-formular: nur den tabellenbereich pruefen
+        def table_body(resp):
+            body = resp.data.decode()
+            return body[body.index('id="hits-table"'):]
+
+        # host asc: aaa-host zuerst
+        resp = client.get("/?sort=host&dir=asc", headers=_basic_auth())
+        body = table_body(resp)
+        assert body.index("aaa.example.com") < body.index("zzz.example.com")
+        # host desc: umgekehrt
+        resp = client.get("/?sort=host&dir=desc", headers=_basic_auth())
+        body = table_body(resp)
+        assert body.index("zzz.example.com") < body.index("aaa.example.com")
+        # path asc
+        resp = client.get("/?sort=path&dir=asc", headers=_basic_auth())
+        body = table_body(resp)
+        assert body.index("/aaa") < body.index("/zzz")
+        # ungueltiger key faellt auf default (time desc) zurueck, kein crash
+        resp = client.get("/?sort=nonexistent", headers=_basic_auth())
+        assert resp.status_code == 200
+        # header sind links mit sort-param
+        assert b'sort-link' in resp.data
+        assert b"sort=host" in resp.data
+
+
+def test_visitor_groups_sortable():
+    store.delete_all()
+    store.add_hit({"ip": "198.51.100.1", "host": "h", "path": "/a", "method": "GET"})
+    store.add_hit({"ip": "198.51.100.1", "host": "h", "path": "/b", "method": "GET"})
+    store.add_hit({"ip": "203.0.113.9", "host": "h", "path": "/c", "method": "GET"})
+    with admin_app.app.test_client() as client:
+        # visits desc: die ip mit 2 hits zuerst
+        resp = client.get("/?group=visitor&sort=visits&dir=desc", headers=_basic_auth())
+        body = resp.data.decode()
+        assert body.index("198.51.100.1") < body.index("203.0.113.9")
+        # visits asc: umgekehrt
+        resp = client.get("/?group=visitor&sort=visits&dir=asc", headers=_basic_auth())
+        body = resp.data.decode()
+        assert body.index("203.0.113.9") < body.index("198.51.100.1")
+
+
+def test_links_sortable_columns():
+    store.delete_all()
+    link_b = store.create_tracked_link(host="example.com", settings={"mode": "error", "status_code": 404}, label="bbb")
+    store.create_tracked_link(host="example.com", settings={"mode": "error", "status_code": 404}, label="aaa")
+    store.add_hit({"ip": "203.0.113.8", "host": "example.com", "path": "/x", "method": "GET", "link_id": link_b["_id"]})
+    with admin_app.app.test_client() as client:
+        # label asc: aaa vor bbb
+        resp = client.get("/links?sort=link&dir=asc", headers=_basic_auth())
+        body = resp.data.decode()
+        assert body.index("aaa") < body.index("bbb")
+        # total desc: der link mit hit zuerst
+        resp = client.get("/links?sort=total&dir=desc", headers=_basic_auth())
+        body = resp.data.decode()
+        assert body.index("bbb") < body.index("aaa")
+        # links-header ebenfalls klickbar
+        assert b"sort-link" in resp.data
+        # legacy-sort (dropdown) funktioniert weiter
+        resp = client.get("/links?sort=oldest", headers=_basic_auth())
+        assert resp.status_code == 200
