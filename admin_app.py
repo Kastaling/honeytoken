@@ -37,6 +37,8 @@ from store import (
     get_hits,
     get_hits_count,
     get_tracked_link_stats,
+    get_visitor_groups,
+    get_visitor_groups_count,
     list_tracked_links,
     update_tracked_link,
 )
@@ -538,6 +540,8 @@ DASHBOARD_HTML = """
         {% if filter_path %}<input type="hidden" name="path" value="{{ filter_path }}">{% endif %}
         {% for h in filter_hosts %}<input type="hidden" name="host" value="{{ h }}">{% endfor %}
         {% if filter_link %}<input type="hidden" name="link" value="{{ filter_link }}">{% endif %}
+        {% if filter_ip %}<input type="hidden" name="ip" value="{{ filter_ip }}">{% endif %}
+        {% if group_by_visitor %}<input type="hidden" name="group" value="visitor">{% endif %}
         <label for="page-num-top">Jump to page</label>
         <input type="number" id="page-num-top" name="page" min="1" max="{{ total_pages }}" value="{{ page }}" aria-label="Page number" style="width:3.5rem;padding:0.35rem 0.5rem;font-size:0.875rem;background:var(--surface);border:1px solid var(--border);color:var(--text);border-radius:4px;text-align:center;">
         <button type="submit">Go</button>
@@ -552,6 +556,8 @@ DASHBOARD_HTML = """
         {% if filter_path %}<input type="hidden" name="path" value="{{ filter_path }}">{% endif %}
         {% for h in filter_hosts %}<input type="hidden" name="host" value="{{ h }}">{% endfor %}
         {% if filter_link %}<input type="hidden" name="link" value="{{ filter_link }}">{% endif %}
+        {% if filter_ip %}<input type="hidden" name="ip" value="{{ filter_ip }}">{% endif %}
+        {% if group_by_visitor %}<input type="hidden" name="group" value="visitor">{% endif %}
         <label for="per-page-top">Per page</label>
         <select name="per_page" id="per-page-top" onchange="this.form.submit()" aria-label="Results per page">
           {% for n in per_page_options %}
@@ -595,6 +601,13 @@ DASHBOARD_HTML = """
             </select>
           </div>
           <div class="filter-group">
+            <label for="filter-group">Group by</label>
+            <select id="filter-group" name="group">
+              <option value="">Hits</option>
+              <option value="visitor" {{ 'selected' if group_by_visitor else '' }}>Visitor (one row per visitor)</option>
+            </select>
+          </div>
+          <div class="filter-group">
             <label for="filter-location">Location contains</label>
             <input type="text" id="filter-location" name="location" value="{{ filter_location }}" placeholder="e.g. United States" maxlength="200">
           </div>
@@ -627,7 +640,38 @@ DASHBOARD_HTML = """
         </div>
       </form>
     </section>
-    {% if hits %}
+{% if group_by_visitor %}
+    {% if visitor_groups %}
+    <table id="hits-table">
+      <thead>
+        <tr>
+          <th>Visitor</th>
+          <th>IP</th>
+          <th title="Number of hits from this visitor">Visits</th>
+          <th title="Distinct paths requested">Paths</th>
+          <th title="{{ timezone }}">First seen</th>
+          <th title="{{ timezone }}">Last seen</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for g in visitor_groups %}
+        <tr class="data-row">
+          <td class="visitor" title="{{ g.get('visitor_fp_id') or 'no fingerprint' }}">{% if g.get('visitor_fp_id') %}{{ g.get('visitor_fp_id')[:12] }}{% else %}no fingerprint{% endif %}</td>
+          <td class="ip">{{ g.get('ip', '') }}{% if g.get('ip_count', 0) > 1 %} (+{{ g.get('ip_count') - 1 }}){% endif %}</td>
+          <td>{{ g.get('visits') }}</td>
+          <td>{{ g.get('path_count') }}</td>
+          <td class="ts" title="{{ timezone }}">{{ format_ts_readable(g.get('first_seen'), timezone) }}</td>
+          <td class="ts" title="{{ timezone }}">{{ format_ts_readable(g.get('last_seen'), timezone) }}</td>
+          <td>{% if g.get('visitor_fp_id') %}<a href="/?visitor_fp={{ g.get('visitor_fp_id') }}&sort_visitor=1">hits</a>{% else %}<a href="/?ip={{ g.get('ip') }}">hits</a>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="empty">No hits yet.</p>
+    {% endif %}
+{% elif hits %}
     <form method="post" action="/hits/delete" id="bulk-delete-form">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <input type="hidden" name="return_page" value="{{ page }}">
@@ -729,7 +773,10 @@ DASHBOARD_HTML = """
       <span><span class="selected-count">0</span> selected</span>
       <button type="submit" form="bulk-delete-form" class="btn-bulk-del" disabled>Delete selected</button>
     </div>
-    {% if total_pages >= 1 %}
+        {% else %}
+    <p class="empty">No hits yet.</p>
+    {% endif %}
+{% if total_pages >= 1 %}
     <nav class="pagination" aria-label="Hits pagination">
       <span class="page-info">Page {{ page }} of {{ total_pages }}</span>
       <a href="?page={{ page - 1 }}&per_page={{ per_page }}{{ filter_query_string }}" class="{{ 'disabled' if page <= 1 else '' }}" aria-label="Previous page">Prev</a>
@@ -744,6 +791,8 @@ DASHBOARD_HTML = """
         {% if filter_path %}<input type="hidden" name="path" value="{{ filter_path }}">{% endif %}
         {% for h in filter_hosts %}<input type="hidden" name="host" value="{{ h }}">{% endfor %}
         {% if filter_link %}<input type="hidden" name="link" value="{{ filter_link }}">{% endif %}
+        {% if filter_ip %}<input type="hidden" name="ip" value="{{ filter_ip }}">{% endif %}
+        {% if group_by_visitor %}<input type="hidden" name="group" value="visitor">{% endif %}
         <label for="page-num-bottom">Jump to page</label>
         <input type="number" id="page-num-bottom" name="page" min="1" max="{{ total_pages }}" value="{{ page }}" aria-label="Page number" style="width:3.5rem;padding:0.35rem 0.5rem;font-size:0.875rem;background:var(--surface);border:1px solid var(--border);color:var(--text);border-radius:4px;text-align:center;">
         <button type="submit">Go</button>
@@ -758,6 +807,8 @@ DASHBOARD_HTML = """
         {% if filter_path %}<input type="hidden" name="path" value="{{ filter_path }}">{% endif %}
         {% for h in filter_hosts %}<input type="hidden" name="host" value="{{ h }}">{% endfor %}
         {% if filter_link %}<input type="hidden" name="link" value="{{ filter_link }}">{% endif %}
+        {% if filter_ip %}<input type="hidden" name="ip" value="{{ filter_ip }}">{% endif %}
+        {% if group_by_visitor %}<input type="hidden" name="group" value="visitor">{% endif %}
         <label for="per-page-bottom">Per page</label>
         <select name="per_page" id="per-page-bottom" onchange="this.form.submit()" aria-label="Results per page">
           {% for n in per_page_options %}
@@ -767,10 +818,7 @@ DASHBOARD_HTML = """
       </form>
     </nav>
     {% endif %}
-    {% else %}
-    <p class="empty">No hits yet.</p>
-    {% endif %}
-  </div>
+      </div>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
   <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js" integrity="sha384-mFKkGiGvT5vo1fEyGCD3hshDdKmW3wzXW/x+fWriYJArD0R3gawT6lMvLboM22c0" crossorigin="anonymous"></script>
   <script>
@@ -2894,6 +2942,9 @@ def _parse_filters():
     link_id = request.args.get("link", type=int)
     if link_id is not None and link_id >= 1:
         filters["link_id"] = link_id
+    ip = (request.args.get("ip") or "").strip()
+    if ip and len(ip) <= 45:
+        filters["ip_exact"] = ip
     return filters
 
 
@@ -2955,6 +3006,8 @@ def _filter_query_string(
     visitor_fp=None,
     repeat=None,
     sort_visitor=None,
+    group=None,
+    ip=None,
 ):
     """Build query string for filter params (for pagination links)."""
     from urllib.parse import urlencode
@@ -2979,6 +3032,10 @@ def _filter_query_string(
             params.append(("host", h))
     if link is not None and link != "":
         params.append(("link", link))
+    if ip is not None and ip != "":
+        params.append(("ip", ip))
+    if group is not None and group != "":
+        params.append(("group", group))
     return ("&" + urlencode(params)) if params else ""
 
 
@@ -3005,11 +3062,20 @@ def dashboard():
     except (ValueError, TypeError):
         pass
     filters = _parse_filters()
-    total_count = get_hits_count(filters)
+    group_by_visitor = (request.args.get("group") or "").strip().lower() in ("visitor", "visitors", "1")
+    if group_by_visitor:
+        total_count = get_visitor_groups_count(filters)
+    else:
+        total_count = get_hits_count(filters)
     total_pages = max(1, (total_count + per_page - 1) // per_page) if total_count else 1
     page = min(page, total_pages)
     offset = (page - 1) * per_page
-    hits = get_hits(limit=per_page, offset=offset, filters=filters)
+    if group_by_visitor:
+        visitor_groups = get_visitor_groups(limit=per_page, offset=offset, filters=filters)
+        hits = []
+    else:
+        visitor_groups = []
+        hits = get_hits(limit=per_page, offset=offset, filters=filters)
     page_geo_points = []
     for h in hits:
         lat, lng = h.get("latitude"), h.get("longitude")
@@ -3039,6 +3105,7 @@ def dashboard():
     filter_link = request.args.get("link", "")
     filter_visitor_fp = request.args.get("visitor_fp", "")
     filter_repeat = request.args.get("repeat", "")
+    filter_ip = request.args.get("ip", "")
     distinct_hosts = get_distinct_hosts()
     tracked_links = list_tracked_links(sort="newest", limit=1000)
     tracked_links_by_id = {link["_id"]: link for link in tracked_links}
@@ -3052,6 +3119,8 @@ def dashboard():
         visitor_fp=filter_visitor_fp or None,
         repeat=filter_repeat or None,
         sort_visitor=bool(filters.get("sort_by_visitor_fp")),
+        group="visitor" if group_by_visitor else None,
+        ip=filter_ip or None,
     )
     return render_template_string(
         DASHBOARD_HTML,
@@ -3076,6 +3145,9 @@ def dashboard():
         filter_fingerprint=filter_fingerprint,
         filter_visitor_fp=filter_visitor_fp,
         filter_repeat=filter_repeat,
+        filter_ip=filter_ip,
+        group_by_visitor=group_by_visitor,
+        visitor_groups=visitor_groups,
         filter_location=filter_location,
         filter_path=filter_path,
         filter_hosts=filter_hosts,

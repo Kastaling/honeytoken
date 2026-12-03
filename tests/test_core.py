@@ -78,3 +78,53 @@ def test_admin_auth_security_headers_and_health():
         status = client.get("/api/status", headers=_basic_auth())
         assert status.status_code == 200
         assert status.json["background"]["capacity"] >= status.json["background"]["workers"]
+
+
+def test_visitor_groups_aggregate_per_fingerprint():
+    store.delete_all()
+    fp = "ab" * 32
+    for path in ("/one", "/two"):
+        hid = store.add_hit({"ip": "203.0.113.8", "host": "example.com", "path": path, "method": "GET"})
+        from db import get_session
+        from models import Hit
+        sess = get_session()
+        try:
+            hit = sess.query(Hit).filter(Hit.id == hid).first()
+            hit.visitor_fp_id = fp
+            sess.commit()
+        finally:
+            sess.close()
+    store.add_hit({"ip": "198.51.100.7", "host": "example.com", "path": "/scan", "method": "GET"})
+
+    groups = store.get_visitor_groups()
+    assert len(groups) == 2
+    by_key = {(g["visitor_fp_id"] or g["ip"]): g for g in groups}
+    fp_group = by_key[fp]
+    assert fp_group["visits"] == 2
+    assert fp_group["path_count"] == 2
+    ip_group = by_key["198.51.100.7"]
+    assert ip_group["visits"] == 1
+    assert ip_group["visitor_fp_id"] == ""
+    assert store.get_visitor_groups_count() == 2
+
+
+def test_admin_dashboard_visitor_grouping_view():
+    store.delete_all()
+    store.add_hit({"ip": "203.0.113.8", "host": "example.com", "path": "/x", "method": "GET"})
+    with admin_app.app.test_client() as client:
+        resp = client.get("/?group=visitor", headers=_basic_auth())
+        assert resp.status_code == 200
+        assert b"Visits" in resp.data
+        assert b"203.0.113.8" in resp.data
+        # drilldown: ip-only group links to the ip filter view
+        assert b"/?ip=203.0.113.8" in resp.data
+        resp_hits = client.get("/?ip=203.0.113.8", headers=_basic_auth())
+        assert resp_hits.status_code == 200
+        assert b"/x" in resp_hits.data
+        # hits-modus unveraendert: treffertabelle + pagination oben und unten
+        resp_plain = client.get("/", headers=_basic_auth())
+        body = resp_plain.data.decode()
+        assert 'id="hits-table"' in body
+        assert body.count('class="pagination"') == 2
+        # visitor-modus hat ebenfalls pagination oben und unten
+        assert resp.data.decode().count('class="pagination"') == 2

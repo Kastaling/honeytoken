@@ -98,6 +98,9 @@ def _apply_filters(query, filters: dict):
                 continue
         if normalized_ids:
             query = query.filter(Hit.link_id.in_(normalized_ids))
+    ip_exact = filters.get("ip_exact")
+    if ip_exact and len(ip_exact) <= 45:
+        query = query.filter(Hit.ip == ip_exact)
     visitor_fp = filters.get("visitor_fp_id")
     if visitor_fp and len(visitor_fp) <= FILTER_VISITOR_FP_MAX_LEN:
         token = visitor_fp_filter_token(visitor_fp)
@@ -204,6 +207,65 @@ def get_distinct_hosts(limit: int = 100) -> list[str]:
         _ensure_db()
         rows = s.query(Hit.host).filter(Hit.host.isnot(None), Hit.host != "").distinct().limit(limit).all()
         return [r[0].strip() for r in rows if r[0] and r[0].strip()]
+    finally:
+        s.close()
+
+
+def get_visitor_groups(limit: int = 500, offset: int = 0, filters: dict | None = None) -> list:
+    """Aggregate hits into one row per visitor.
+
+    The group key is the visitor fingerprint when present, otherwise the
+    client IP (scanner hits without JS fingerprint still aggregate).
+    Returns dicts with group stats; ``visitor_fp_id`` is only set for
+    fingerprint-based groups.
+    """
+    s = _session()
+    try:
+        _ensure_db()
+        key = func.coalesce(Hit.visitor_fp_id, Hit.ip).label("gkey")
+        q = s.query(
+            key,
+            func.max(Hit.visitor_fp_id).label("visitor_fp_id"),
+            func.max(Hit.ip).label("ip"),
+            func.count(Hit.id).label("visits"),
+            func.min(Hit.created_at).label("first_seen"),
+            func.max(Hit.created_at).label("last_seen"),
+            func.count(func.distinct(Hit.ip)).label("ip_count"),
+            func.count(func.distinct(Hit.path)).label("path_count"),
+            func.max(Hit.id).label("latest_hit_id"),
+        )
+        q = _apply_filters(q, filters or {})
+        q = q.group_by(key).order_by(func.max(Hit.created_at).desc())
+        rows = q.offset(offset).limit(limit).all()
+        out = []
+        for r in rows:
+            out.append(
+                {
+                    "visitor_fp_id": r.visitor_fp_id or "",
+                    "ip": r.ip or "",
+                    "visits": r.visits,
+                    "first_seen": r.first_seen.isoformat() + "Z" if r.first_seen else None,
+                    "last_seen": r.last_seen.isoformat() + "Z" if r.last_seen else None,
+                    "ip_count": r.ip_count,
+                    "path_count": r.path_count,
+                    "latest_hit_id": r.latest_hit_id,
+                }
+            )
+        return out
+    finally:
+        s.close()
+
+
+def get_visitor_groups_count(filters: dict | None = None) -> int:
+    """Number of distinct visitor groups (for pagination)."""
+    s = _session()
+    try:
+        _ensure_db()
+        key = func.coalesce(Hit.visitor_fp_id, Hit.ip).label("gkey")
+        q = s.query(key)
+        q = _apply_filters(q, filters or {})
+        sub = q.group_by(key).subquery()
+        return s.query(func.count()).select_from(sub).scalar() or 0
     finally:
         s.close()
 
